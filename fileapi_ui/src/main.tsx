@@ -4180,7 +4180,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
       selectedItems[0].isDirectory ||
       !hasCapability("share");
     const deleteDisabled = activePane === "local"
-      ? localReadOnly || busy || !localSelectedItems.length
+      ? true
       : busy || !selectedItems.length || !remoteReady;
     const newFolderDisabled = activePane === "local" ? localReadOnly || busy : busy || !remoteReady;
     const downloadDisabled = busy || !selectedItems.length || !(locationOnline && hasCapability("read"));
