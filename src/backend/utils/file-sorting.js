@@ -15,12 +15,26 @@ const modifiedTimestamp = (value) => {
   return 0;
 };
 
+// Type sorting: directories always sort first (independent of asc/desc);
+// files are grouped by lower-cased extension, extension-less files last.
+const fileType = (item) => {
+  if (item?.isDirectory) return '\u0000dir';
+  const name = String(item?.name || '');
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '\uffff';
+};
+
 const compareFiles = (left, right, sort = 'name', order = 'asc', directoriesFirst = false) => {
   if (directoriesFirst && Boolean(left?.isDirectory) !== Boolean(right?.isDirectory)) {
     return left?.isDirectory ? -1 : 1;
   }
   let result;
-  if (sort === 'modified') {
+  if (sort === 'type') {
+    const leftDir = Boolean(left?.isDirectory);
+    const rightDir = Boolean(right?.isDirectory);
+    if (leftDir !== rightDir) return leftDir ? -1 : 1;
+    result = compareNaturalNames(fileType(left), fileType(right));
+  } else if (sort === 'modified') {
     result = modifiedTimestamp(left?.modified) - modifiedTimestamp(right?.modified);
   } else if (sort === 'size') {
     result = (Number(left?.size) || 0) - (Number(right?.size) || 0);
@@ -39,7 +53,7 @@ const sortFiles = (files, sort = 'name', order = 'asc', directoriesFirst = false
   [...(Array.isArray(files) ? files : [])].sort((left, right) => compareFiles(left, right, sort, order, directoriesFirst));
 
 const normalizeSort = (sort, order, directoriesFirst) => ({
-  sort: ['name', 'modified', 'size', 'directory'].includes(sort) ? sort : 'name',
+  sort: ['name', 'modified', 'size', 'type', 'directory'].includes(sort) ? sort : 'name',
   order: order === 'desc' ? 'desc' : 'asc',
   directoriesFirst: directoriesFirst === true || directoriesFirst === 'true'
 });

@@ -90,6 +90,28 @@ test('stable numeric sorting preserves source records and distinguishes duplicat
     assert.equal(sortFiles([{ name: 'z', isDirectory: true }, { name: 'a' }], 'directory', 'desc')[0].name, 'z');
 });
 
+test('shared sort utility orders name/modified/type/size identically for both browser styles', () => {
+    const { sortFiles: sharedSort } = loadSource('../public/components/file-sort-utils.js');
+    const files = [
+        { name: 'notes.txt', path: 'notes.txt', modified: 3000, size: 10 },
+        { name: 'docs', path: 'docs', isDirectory: true, modified: 1000, size: 0 },
+        { name: 'LICENSE', path: 'LICENSE', modified: 2000, size: 99 },
+        { name: 'photo.PNG', path: 'photo.PNG', modified: 4000, size: 30 },
+        { name: 'data.csv', path: 'data.csv', modified: 500, size: 40 }
+    ];
+    // The browser component re-exports the shared utility; each bundle loads its
+    // own module instance, so verify behavioral equivalence instead of identity.
+    assert.deepEqual(sharedSort(files, 'name'), sortFiles(files, 'name'));
+    assert.deepEqual(sharedSort(files, 'name').map(file => file.name), ['data.csv', 'docs', 'LICENSE', 'notes.txt', 'photo.PNG']);
+    assert.deepEqual(sharedSort(files, 'modified').map(file => file.name), ['data.csv', 'docs', 'LICENSE', 'notes.txt', 'photo.PNG']);
+    assert.deepEqual(sharedSort(files, 'size').map(file => file.name), ['docs', 'notes.txt', 'photo.PNG', 'data.csv', 'LICENSE']);
+    // Type: directory leads in both directions; extensions group case-insensitively; extension-less last (asc).
+    assert.deepEqual(sharedSort(files, 'type').map(file => file.name), ['docs', 'data.csv', 'photo.PNG', 'notes.txt', 'LICENSE']);
+    assert.deepEqual(sharedSort(files, 'type', 'desc').map(file => file.name), ['docs', 'LICENSE', 'notes.txt', 'photo.PNG', 'data.csv']);
+    // Descending reverses non-directory comparisons only.
+    assert.deepEqual(sharedSort(files, 'size', 'desc').map(file => file.name), ['LICENSE', 'data.csv', 'photo.PNG', 'notes.txt', 'docs']);
+});
+
 test('directory and search generations invalidate success, failure, selection and finalization together', () => {
     const gate = createRequestGate();
     const directory = gate.begin();

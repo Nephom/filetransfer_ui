@@ -5,6 +5,7 @@ import PaneTerminalWindow from './PaneTerminalWindow.js';
 import PaneTools, { PaneTerminalLauncher } from './PaneTools.js';
 import { clearLegacyPaneBackgroundStorage, deletePaneBackground, loadPaneBackground, savePaneBackground } from './pane-background-storage.js';
 import { normalisePanePath, paneHeaders, paneItemKey, paneViewModeKey, usePaneMenuPosition } from './pane-workspace-utils.js';
+import { sortFiles } from './file-sort-utils.js';
 
 const formatQueueSize = (size) => {
     const bytes = Number(size);
@@ -104,7 +105,7 @@ const consumePasteProgressStream = async (response, onEvent) => {
     return terminalEvent;
 };
 
-const emptyPane = (id, locationId, z) => ({ id, locationId, path: '', files: [], selected: [], query: '', loading: true, error: '', mode: localStorage.getItem(paneViewModeKey) || 'details', minimized: false, maximized: false, z });
+const emptyPane = (id, locationId, z) => ({ id, locationId, path: '', files: [], selected: [], query: '', loading: true, error: '', mode: localStorage.getItem(paneViewModeKey) || 'details', sortKey: 'name', sortDirection: 'asc', minimized: false, maximized: false, z });
 
 export default function PaneWorkspace({ token, user, onLogout, onStyleChange, onOpenShareLinks, shareManager = null, transferQueue = [], onCancelUpload, onResumeUpload, onRetryUpload, onDiscardUpload, onClearNeedsAction, onClearFinished, onUploadFiles, onDownloadItems, onQueueDownloadItems, onTrackTransfer, onUpdateTransfer, onFinishTransfer, collectDroppedUpload, defaultArchiveFormat = 'tar.gz', onArchiveFormatChange, onDismissTerminalMenu }) {
     const [locations, setLocations] = React.useState([]);
@@ -333,17 +334,27 @@ export default function PaneWorkspace({ token, user, onLogout, onStyleChange, on
     };
     const selectedItems = (pane) => pane.files.filter((file) => pane.selected.includes(paneItemKey(file)));
 
-    const loadFiles = async (id, path = '', query = '') => {
+    const loadFiles = async (id, path = '', query = '', sortOverride = null) => {
         const pane = windowsRef.current.find((item) => item.id === id); const location = locationFor(pane?.locationId);
         if (!pane || !location) return;
+        const sortKey = sortOverride?.sortKey || pane.sortKey || 'name';
+        const sortDirection = sortOverride?.sortDirection === 'desc' ? 'desc' : 'asc';
         patchWindow(id, { loading: true, error: '' });
         try {
-            const url = query ? `/api/files/search?query=${encodeURIComponent(query)}` : `/api/files?path=${encodeURIComponent(path)}&sort=name&order=asc`;
+            // The search endpoint returns index order, so search results are sorted
+            // client-side; directory listings are sorted by the server instead.
+            const url = query ? `/api/files/search?query=${encodeURIComponent(query)}` : `/api/files?path=${encodeURIComponent(path)}&sort=${encodeURIComponent(sortKey)}&order=${sortDirection}`;
             const response = await fetch(url, { headers: paneHeaders(token, location) });
             const data = await response.json().catch(() => ({}));
             if (!response.ok || data.indexing) throw new Error(data.message || 'Unable to load this folder.');
-            patchWindow(id, { files: (data.files || []).filter((file) => file?.name), path: data.currentPath || path, query, loading: false, selected: [] });
+            const files = (data.files || []).filter((file) => file?.name);
+            patchWindow(id, { files: query ? sortFiles(files, sortKey, sortDirection) : files, path: data.currentPath || path, query, loading: false, selected: [] });
         } catch (error) { patchWindow(id, { loading: false, error: error.message }); }
+    };
+    const changeSort = (id, key, direction) => {
+        patchWindow(id, { sortKey: key, sortDirection: direction });
+        const pane = windowsRef.current.find((item) => item.id === id);
+        if (pane) void loadFiles(id, pane.path, pane.query, { sortKey: key, sortDirection: direction });
     };
     const openWindow = (locationId) => {
         const id = `pane-${nextId}`;
@@ -966,7 +977,7 @@ export default function PaneWorkspace({ token, user, onLogout, onStyleChange, on
             </section>}
             <section className="pane-center">
                 <div className="pane-window-layer">
-                    {windows.map((pane) => <PaneFileWindow key={pane.id} window={pane} location={locationFor(pane.locationId)} active={activeId === pane.id && !pane.minimized} selectedItems={selectedItems(pane)} onFocus={focusWindow} onClose={closeWindow} onMinimize={minimizeWindow} onToggleMaximize={toggleMaximizeWindow} onAction={runAction} onModeChange={(id, mode) => patchWindow(id, { mode })} onQueryChange={(id, query) => patchWindow(id, { query })} onLoadFiles={loadFiles} onChoose={choose} onDrop={handleDrop} onMove={moveWindow} onContextMenu={showWindowContextMenu} />)}
+                    {windows.map((pane) => <PaneFileWindow key={pane.id} window={pane} location={locationFor(pane.locationId)} active={activeId === pane.id && !pane.minimized} selectedItems={selectedItems(pane)} onFocus={focusWindow} onClose={closeWindow} onMinimize={minimizeWindow} onToggleMaximize={toggleMaximizeWindow} onAction={runAction} onModeChange={(id, mode) => patchWindow(id, { mode })} onSortChange={changeSort} onQueryChange={(id, query) => patchWindow(id, { query })} onLoadFiles={loadFiles} onChoose={choose} onDrop={handleDrop} onMove={moveWindow} onContextMenu={showWindowContextMenu} />)}
                     {terminalWindows.map((pane) => <PaneTerminalWindow key={pane.id} window={pane} token={token} active={activeId === pane.id && !pane.minimized} onFocus={focusWindow} onClose={closeTerminalWindow} onMinimize={minimizeWindow} onToggleMaximize={toggleMaximizeWindow} onMove={moveWindow} onTitlePointerDown={onTitlePointerDown(pane.id)} onTitlePointerMove={onTitlePointerMove(pane.id)} onTitlePointerUp={onTitlePointerUp(pane.id)} />)}
                 </div>
                 {(windows.some((pane) => pane.minimized) || terminalWindows.some((pane) => pane.minimized)) && <div className="pane-minimized-dock" aria-label="Minimized windows">

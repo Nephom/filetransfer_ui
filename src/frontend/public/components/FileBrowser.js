@@ -3,6 +3,8 @@ import WebQueueStore from '../queue/store.js';
 import VirtualFileList from './VirtualFileList.js';
 import PaneWorkspace from './PaneWorkspace.js';
 import { buildBrowserManifestPages, buildBrowserUploadManifest, inferBrowserUploadDirectories, planBrowserUploadChildren, rebindBrowserUploadManifest } from '../upload-batching.js';
+import { compareFileNames, sortFiles } from './file-sort-utils.js';
+export { sortFiles };
 
 const formatSize = (size) => {
     if (!size) return size === 0 ? '0 B' : '--';
@@ -15,16 +17,6 @@ const formatDate = (value) => value ? new Date(value).toLocaleString() : '--';
 const itemKey = (item) => item.path || item.name;
 const fileIcon = (item) => item.isDirectory ? '📁' : '📄';
 const normalisePath = (value) => (value || '').replace(/^\/+|\/+$/g, '');
-const fileTimestamp = (value) => {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (typeof value === 'string' && value.trim()) {
-        const numeric = Number(value);
-        if (Number.isFinite(numeric)) return numeric;
-        const parsed = Date.parse(value);
-        if (Number.isFinite(parsed)) return parsed;
-    }
-    return 0;
-};
 const formatRate = (bytesPerSecond) => {
     if (!bytesPerSecond || bytesPerSecond < 1) return '--';
     const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
@@ -36,18 +28,6 @@ const formatRate = (bytesPerSecond) => {
     }
     return `${value.toFixed(unit ? 1 : 0)} ${units[unit]}`;
 };
-const compareFileNames = (left, right) => String(left || '').localeCompare(String(right || ''), undefined, { numeric: true, sensitivity: 'base' });
-const compareFiles = (left, right, key, direction, directoriesFirst = false) => {
-    if (directoriesFirst && Boolean(left.isDirectory) !== Boolean(right.isDirectory)) return left.isDirectory ? -1 : 1;
-    let result = key === 'modified'
-        ? fileTimestamp(left.modified) - fileTimestamp(right.modified)
-        : key === 'size'
-            ? (Number(left.size) || 0) - (Number(right.size) || 0)
-            : compareFileNames(left.name, right.name);
-    if (!result) result = compareFileNames(left.name, right.name) || String(left.path || '').localeCompare(String(right.path || ''));
-    return direction === 'desc' ? -result : result;
-};
-export const sortFiles = (items, key = 'name', direction = 'asc', directoriesFirst = key === 'directory') => [...items].sort((left, right) => compareFiles(left, right, key, direction, directoriesFirst));
 export const deleteGroups = (items, currentPath) => {
     const groups = new Map();
     items.forEach(item => {
@@ -365,6 +345,16 @@ export default function FileBrowser({ token, user, onLogout }) {
             if (request.current()) setLoading(false);
         }
     };
+
+    // Re-fetch the current directory whenever the sort selection changes so the
+    // server returns items already ordered (pagination stays correct). The
+    // requestGate cancels any in-flight listing request, so rapid sort toggling
+    // cannot interleave stale responses.
+    React.useEffect(() => {
+        if (loading || files.length === 0) return;
+        void loadFiles(currentPath, locationId);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [sortKey, sortDirection]);
 
     const refreshCurrentDirectory = async () => {
         const refreshPath = currentPath;
@@ -1842,7 +1832,7 @@ export default function FileBrowser({ token, user, onLogout }) {
              <button disabled={!hasCapability('mkdir')} onClick={() => setModal('folder')}>New folder</button><span className="divider" />
               <button disabled={!selectedItems.length || downloading || !hasCapability('read')} onClick={startDownload}>{downloading ? 'Preparing download...' : 'Download'}</button><button className="optional" onClick={() => setQueueOpen((open) => !open)}>Transfer Queue{queueItems.some((item) => ['queued', 'running', 'retrying'].includes(item.status)) ? ` (${queueItems.filter((item) => ['queued', 'running', 'retrying'].includes(item.status)).length})` : ''}</button><button disabled={!selectedItems.length || moving || !hasCapability('move')} onClick={() => setModal('move')}>Move</button><button disabled={selectedItems.length !== 1 || !hasCapability('rename')} onClick={() => setModal('rename')}>Rename</button>
                <button className="optional" disabled={selectedItems.length !== 1 || selectedItems[0].isDirectory || !hasCapability('share')} onClick={() => { setCreatedShareLinks(null); setModal('share'); }}>Share</button>{aiAvailable && <button className="optional" disabled={selectedItems.length !== 1 || selectedItems[0].isDirectory || !hasCapability('read')} onClick={() => void analyzeSelectedFile()}>AI analyze</button>}<button disabled={!selectedItems.length || !hasCapability('delete')} onClick={remove}>Delete</button><span className="divider" />
-               <button className="optional" onClick={selectAll}>Select all</button><label className="sort-control">Sort<select value={sortKey} onChange={(event) => setSortKey(event.target.value)} aria-label="Sort files"><option value="name">Name</option><option value="modified">Modified</option><option value="size">Size</option><option value="directory">Directory first</option></select><button type="button" onClick={() => setSortDirection((current) => current === 'asc' ? 'desc' : 'asc')} aria-label={`Sort ${sortDirection === 'asc' ? 'descending' : 'ascending'}`}>{sortDirection === 'asc' ? 'Ascending' : 'Descending'}</button></label><span className="view-switch" aria-label="File view"><button className={viewMode === 'details' ? 'active' : ''} onClick={() => setViewMode('details')}>Details</button><button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')}>Grid</button></span><button className="optional" onClick={openShareLinks}>Share Links</button><button onClick={() => { void refreshCurrentDirectory(); }} disabled={loading}>Refresh</button>
+               <button className="optional" onClick={selectAll}>Select all</button><label className="sort-control">Sort<select value={sortKey} onChange={(event) => setSortKey(event.target.value)} aria-label="Sort files"><option value="name">Name</option><option value="modified">Modified</option><option value="type">Type</option><option value="size">Size</option></select><button type="button" onClick={() => setSortDirection((current) => current === 'asc' ? 'desc' : 'asc')} aria-label={`Sort ${sortDirection === 'asc' ? 'descending' : 'ascending'}`}>{sortDirection === 'asc' ? 'Ascending' : 'Descending'}</button></label><span className="view-switch" aria-label="File view"><button className={viewMode === 'details' ? 'active' : ''} onClick={() => setViewMode('details')}>Details</button><button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')}>Grid</button></span><button className="optional" onClick={openShareLinks}>Share Links</button><button onClick={() => { void refreshCurrentDirectory(); }} disabled={loading}>Refresh</button>
         </nav>
          <div className="navigation"><button className="nav-button" aria-label="Go up" disabled={!currentPath && !searching} onClick={goUp}>↑</button><div className="crumbs"><button onClick={() => loadFiles('')}>/</button>{crumbs.map((part, index) => <React.Fragment key={`${part}-${index}`}><span className="crumb-separator">›</span><button onClick={() => loadFiles(crumbs.slice(0, index + 1).join('/'))}>{part}</button></React.Fragment>)}</div><div className="search-control"><input className="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') searchFiles(); if (event.key === 'Escape') clearSearch(); }} placeholder="Search files" aria-label="Search files" />{(search || searching) && <button className="clear-search" onClick={clearSearch} aria-label="Clear search">×</button>}</div></div>
           <main className="workspace"><aside className="sidebar"><span className="sidebar-label">Locations</span>{locationsLoading && locations.length === 0 ? <span className="tree-loading">Loading Locations...</span> : locations.map((location) => <section className="location-section" key={location.id}><div className={`tree-node ${location.id === locationId ? 'active' : ''}`} onDragOver={(event) => { if (isExternalFileDrag(event)) return; if (isValidMoveTarget(dragItems, '', location.id)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(`${location.id}:`); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event) => { if (isExternalFileDrag(event)) return; event.preventDefault(); endDrag(); moveItems(dragItems, '', location.id); }}><button className="tree-toggle" aria-label={`${expandedLocations[location.id] ? 'Collapse' : 'Expand'} ${location.displayName}`} onClick={() => toggleLocation(location.id)}>{expandedLocations[location.id] ? '−' : '+'}</button><button className={`tree-folder ${dropTarget === `${location.id}:` ? 'drop-target' : ''}`} onClick={() => selectLocation(location.id)}><span className="folder-mini" />{location.displayName}</button><span className={`location-status-dot ${location.status === 'online' ? 'online' : ''}`} title={location.status || 'unknown'} aria-label={location.status || 'unknown'} /></div>{expandedLocations[location.id] && renderLocationTree(location.id)}</section>)}</aside>
