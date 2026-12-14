@@ -23,9 +23,6 @@
         .commandbar button, .context-menu button { border: 1px solid transparent; background: transparent; border-radius: 5px; cursor: pointer; padding: 8px 11px; white-space: nowrap; font-size: 13px; }
         .commandbar button:hover, .context-menu button:hover { background: #173653; border-color: #315b7e; }
         .commandbar button:disabled { opacity: .42; cursor: default; }
-        .sort-control { display: inline-flex; align-items: center; gap: 4px; color: #91a9c0; font-size: 12px; white-space: nowrap; }
-        .sort-control select { height: 30px; padding: 0 6px; border: 1px solid #315b7e; border-radius: 4px; color: #e6eefc; background: #091b2d; }
-        .sort-control button { padding: 6px 8px; }
         .commandbar button:disabled:hover { background: transparent; }
         .commandbar .primary { background: linear-gradient(135deg, #1477c9, #168bb9); border-color: #43c9ed; color: white; box-shadow: 0 0 18px rgba(37,185,231,.22); }
         .commandbar .primary:hover { background: #168bc1; }
@@ -60,6 +57,8 @@
         .virtual-table-spacer, .virtual-table-spacer td { padding: 0 !important; border: 0; line-height: 0; }
         .file-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 14px; }
         .file-table th { height: 36px; color: #79a1c3; text-align: left; font-size: 11px; letter-spacing: .05em; font-weight: 700; border-bottom: 1px solid #254764; user-select: none; }
+        .file-table th .file-sort-header { display: inline-flex; gap: 3px; padding: 0; border: 0; color: inherit; font: inherit; letter-spacing: inherit; background: transparent; cursor: pointer; }
+        .file-table th .file-sort-header:hover { color: #4ad9f4; }
         .file-table th:first-child, .file-table td:first-child { width: 48%; padding-left: 12px; }
         .file-table th:nth-child(2) { width: 17%; }.file-table th:nth-child(3) { width: 18%; }.file-table th:nth-child(4) { width: 17%; }
         .file-row { height: 40px; cursor: grab; border-bottom: 1px solid transparent; }.file-row:active { cursor: grabbing; }
@@ -119,7 +118,6 @@
          .pane-files td, .pane-files th { padding: 7px; border-bottom: 1px solid #142f48; text-align: left; }
          .pane-files th .pane-sort-header { display: inline-flex; gap: 3px; padding: 0; border: 0; color: inherit; font: inherit; background: transparent; cursor: pointer; }
          .pane-files th .pane-sort-header:hover { color: #4ad9f4; }
-         .pane-sort-control select { height: 26px; }
          .pane-files tr { cursor: grab; }
          .pane-files tr:hover, .pane-files tr.selected { background: #164565; }
          .pane-files tr:active { cursor: grabbing; }

@@ -10,7 +10,7 @@ export function virtualRange(count, columns, pitch, viewport, scroll, overscan =
     return { first, last, rows, top, start: first * columns, end: Math.min(count, last * columns) };
 }
 
-export default function VirtualFileList({ items, mode, renderItem, onChoose, onOpen, onClear }) {
+export default function VirtualFileList({ items, mode, renderItem, onChoose, onOpen, onClear, sortKey, sortDirection, onSortChange }) {
     const listRef = React.useRef(null);
     const [geometry, setGeometry] = React.useState({ columns: 1, size: mode === 'grid' ? 152 : 40, gap: 0, viewport: 0, scroll: 0, origin: 0 });
     const [focused, setFocused] = React.useState(null);
@@ -119,7 +119,9 @@ export default function VirtualFileList({ items, mode, renderItem, onChoose, onO
         },
         onDragEndCapture: () => setDragged(null)
     };
+    const sortIndicator = key => sortKey === key ? (sortDirection === 'desc' ? ' ▼' : ' ▲') : '';
+    const sortHeader = (key, label) => <th><button type="button" className="file-sort-header" onClick={() => onSortChange?.(key)} aria-label={`Sort by ${label}`} aria-sort={sortKey === key ? (sortDirection === 'desc' ? 'descending' : 'ascending') : 'none'}>{label}{sortIndicator(key)}</button></th>;
     return mode === 'grid'
         ? <div ref={listRef} className="file-grid" role="list" {...handlers} onClick={event => { if (event.target === event.currentTarget || event.target.classList.contains('virtual-grid-spacer')) onClear(); }}>{children}</div>
-        : <table ref={listRef} className="file-table" aria-rowcount={items.length + 1} {...handlers}><thead><tr><th>Name</th><th>Date modified</th><th>Type</th><th>Size</th></tr></thead><tbody>{children}</tbody></table>;
+        : <table ref={listRef} className="file-table" aria-rowcount={items.length + 1} {...handlers}><thead><tr>{sortHeader('name', 'Name')}{sortHeader('modified', 'Date modified')}{sortHeader('type', 'Type')}{sortHeader('size', 'Size')}</tr></thead><tbody>{children}</tbody></table>;
 }
