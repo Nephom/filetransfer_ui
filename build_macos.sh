@@ -207,6 +207,18 @@ resolve_webview_url() {
   ' "$page" || die "Microsoft's WebView2 page did not expose an x64 fixed-runtime CAB URL. Set WEBVIEW2_FIXED_RUNTIME_URL explicitly."
 }
 
+cleanup_old_webview_cabs() {
+  local keep="$1"
+  local candidate
+  for candidate in "$DOWNLOAD_ROOT"/Microsoft.WebView2.FixedVersionRuntime.*.cab; do
+    [[ -f "$candidate" ]] || continue
+    if [[ "$candidate" != "$keep" ]]; then
+      printf 'Removing outdated WebView2 CAB: %s\n' "$candidate"
+      rm -f "$candidate"
+    fi
+  done
+}
+
 ensure_webview_runtime() {
   mkdir -p "$DOWNLOAD_ROOT" "$EXTRACT_ROOT"
   local url archive
@@ -234,6 +246,8 @@ ensure_webview_runtime() {
   run cabextract --quiet --directory "$EXTRACT_ROOT" "$archive"
   find "$EXTRACT_ROOT" -type f -name msedgewebview2.exe -print -quit | grep -q . \
     || die "WebView2 CAB did not contain msedgewebview2.exe."
+
+  cleanup_old_webview_cabs "$archive"
 
   rm -rf "$STAGING_ROOT"
   mkdir -p "$STAGING_ROOT"
