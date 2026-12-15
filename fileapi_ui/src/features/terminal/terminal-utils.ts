@@ -62,18 +62,31 @@ type RecordingParserState = "text" | "escape" | "csi" | "string";
 /** Removes terminal protocol bytes from the recording's plain transcript.
  * The parser is stateful because SSH output can split one VT sequence across
  * multiple Tauri events. This is intentionally separate from stripAnsi: the
- * live terminal and prompt detection must keep their existing behavior. */
+ * live terminal and prompt detection must keep their existing behavior.
+ *
+ * The parser also maintains a real line buffer with a cursor column, so the
+ * transcript reflects what the screen actually shows after shell line editing
+ * (history recall with the arrow keys, backspace, in-place overwrites).
+ * Earlier versions only tracked the column and never removed characters, so
+ * an edited recalled command was recorded as the old line with the new
+ * characters appended on top -- the "overlapping" transcript. Printable
+ * characters now overwrite at the cursor (like a terminal in non-insert
+ * mode), `\b` moves the cursor left (readline deletes with `\b \b`), `\r`
+ * returns to column 0 for redraws, and the cursor-movement / erase-line CSI
+ * sequences readline emits while editing are applied to the buffer. */
 export class RecordingPlainTranscript {
   private state: RecordingParserState = "text";
   private stringTerminatedByEscape = false;
+  private line = "";
   private column = 0;
+  private csiParameters = "";
 
   consume(value: string) {
     let plain = "";
     for (const character of value) {
       const code = character.charCodeAt(0);
       if (this.state === "escape") {
-        if (character === "[") this.state = "csi";
+        if (character === "[") { this.state = "csi"; this.csiParameters = ""; }
         else if (character === "]" || character === "P" || character === "^" || character === "_") {
           this.state = "string";
           this.stringTerminatedByEscape = false;
@@ -81,7 +94,18 @@ export class RecordingPlainTranscript {
         continue;
       }
       if (this.state === "csi") {
-        if (code >= 0x40 && code <= 0x7e) this.state = "text";
+        if (code >= 0x30 && code <= 0x3f) {
+          // Parameter/intermediate bytes: digits, ';', and the 0x30-0x3f range.
+          this.csiParameters += character;
+          continue;
+        }
+        if (code >= 0x40 && code <= 0x7e) {
+          this.state = "text";
+          this.applyCsiFinalByte(character);
+          continue;
+        }
+        // Anything else invalidates the sequence; stay in text mode.
+        this.state = "text";
         continue;
       }
       if (this.state === "string") {
@@ -98,10 +122,13 @@ export class RecordingPlainTranscript {
       }
       if (code === 0x9b) {
         this.state = "csi";
+        this.csiParameters = "";
         continue;
       }
       if (character === "\n") {
+        plain += this.line;
         plain += character;
+        this.line = "";
         this.column = 0;
         continue;
       }
@@ -111,8 +138,7 @@ export class RecordingPlainTranscript {
       }
       if (character === "\t") {
         const spaces = 8 - (this.column % 8);
-        plain += " ".repeat(spaces);
-        this.column += spaces;
+        this.insertText(" ".repeat(spaces));
         continue;
       }
       if (character === "\b") {
@@ -120,10 +146,74 @@ export class RecordingPlainTranscript {
         continue;
       }
       if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) continue;
-      plain += character;
-      this.column += 1;
+      this.insertText(character);
     }
     return plain;
+  }
+
+  /** Insert text at the cursor: overwrite existing characters (terminal
+   * non-insert mode) or append past the end of the line. */
+  private insertText(text: string) {
+    const end = Math.min(this.line.length, this.column + text.length);
+    this.line = this.line.slice(0, this.column) + text + this.line.slice(end);
+    this.column += text.length;
+  }
+
+  /** Apply one CSI final byte that affects the current line's content or
+   * cursor column. Vertical movement, scrolling and everything else is
+   * ignored: the plain transcript only models the line being edited. */
+  private applyCsiFinalByte(finalByte: string) {
+    const parameters = this.csiParameters
+      .split(";")
+      .map((parameter) => (Number.parseInt(parameter, 10) || 0));
+    // Cursor-movement / insert / delete commands default their count to 1
+    // when the parameter is omitted or 0 (`ESC [ D` moves one column left);
+    // erase-in-line defaults to 0 (erase to end of line).
+    const count = (value: number) => (value || 1);
+    switch (finalByte) {
+      case "C": // Cursor forward: move right, clamped at the line end.
+        this.column = Math.min(this.line.length, this.column + count(parameters[0]));
+        break;
+      case "D": // Cursor backward: move left.
+        this.column = Math.max(0, this.column - count(parameters[0]));
+        break;
+      case "G": // Cursor horizontal absolute.
+        this.column = Math.max(0, Math.min(this.line.length, count(parameters[0]) - 1));
+        break;
+      case "H":
+      case "f": // Cursor position (row;column): only the column matters here.
+        this.column = Math.max(0, Math.min(this.line.length, count(parameters[1]) - 1));
+        break;
+      case "K": { // Erase in line: 0/omitted = to end, 1 = from start, 2 = whole line.
+        const mode = parameters[0] || 0;
+        if (mode === 1) {
+          this.line = this.line.slice(this.column);
+          this.column = 0;
+        } else if (mode === 2) {
+          this.line = "";
+          this.column = 0;
+        } else {
+          this.line = this.line.slice(0, this.column);
+        }
+        break;
+      }
+      case "P": // Delete characters at the cursor.
+        this.line = this.line.slice(0, this.column) + this.line.slice(this.column + count(parameters[0]));
+        break;
+      case "@": // Insert blank characters at the cursor.
+        this.insertText(" ".repeat(count(parameters[0])));
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Returns the buffered partial line (everything after the last newline)
+   * without emitting it, so a recording stopped mid-line does not lose the
+   * current line from the plain transcript -- a shell prompt has no trailing
+   * newline, so this is the normal state when recording stops. */
+  pendingLine() {
+    return this.line;
   }
 
 }

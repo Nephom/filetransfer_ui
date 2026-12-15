@@ -1,15 +1,15 @@
 //! Disk-backed SSH terminal recording.
 //!
-//! Historically, "Start Recording" accumulated the raw/plain/command
-//! transcripts as three ever-growing `String`s held in the frontend's React
-//! state (see the removed `SshTerminalTab.rawLog`/`.plainLog`/`.commandLog`
+//! Historically, "Start Recording" accumulated the raw/plain
+//! transcripts as ever-growing `String`s held in the frontend's React
+//! state (see the removed `SshTerminalTab.rawLog`/`.plainLog`
 //! fields) for the entire duration of the recording, only ever touching disk
 //! once -- when the user pressed "Save Log" -- via a single `std::fs::write`
 //! of the whole accumulated string. A long-running recording therefore held
 //! its entire transcript in the WebView process's JS heap.
 //!
 //! This module replaces that with an append-as-you-go design: every chunk of
-//! SSH output (and every detected command line) is written straight to a
+//! SSH output is written straight to a
 //! small set of on-disk temp files the moment it arrives, so the frontend
 //! never needs to hold more than the current chunk in memory. The temp files
 //! live under `<install dir>/temp` (a portable-install-friendly location,
@@ -46,8 +46,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // force-quit can lose the still-buffered tail (bounded to at most
 // `RECORDING_FLUSH_BYTES` bytes or `RECORDING_FLUSH_INTERVAL` of output),
 // which is the deliberate trade-off this buffering makes. The frontend's
-// `RecordingStats` byte/line counters are unaffected -- they still count
-// every logical byte/command the moment it arrives, buffered or not, so
+// `RecordingStats` byte counters are unaffected -- they still count
+// every logical byte the moment it arrives, buffered or not, so
 // the UI's "how much has been recorded" display stays accurate even
 // between physical flushes.
 const RECORDING_FLUSH_BYTES: usize = 64 * 1024;
@@ -84,23 +84,20 @@ pub(crate) fn recording_temp_dir() -> Result<PathBuf, String> {
 }
 
 /// One tab's in-progress recording: open file handles for the raw (with
-/// ANSI escapes), plain (stripped), and commands transcripts, plus the
-/// running byte/line counters returned to the frontend so it never has to
-/// re-read its own files just to know "is there anything recorded yet".
+/// ANSI escapes) and plain (stripped) transcripts, plus the running byte
+/// counters returned to the frontend so it never has to re-read its own
+/// files just to know "is there anything recorded yet".
 struct RecordingEntry {
     raw_path: PathBuf,
     plain_path: PathBuf,
-    commands_path: PathBuf,
     raw_file: File,
     plain_file: File,
-    commands_file: File,
     // Running logical totals -- incremented the instant a chunk arrives,
     // regardless of whether it has been physically flushed to disk yet, so
     // `RecordingStats` (and thus the frontend's "has anything been
     // recorded?"/byte-count UI) is always accurate.
     raw_bytes: u64,
     plain_bytes: u64,
-    command_count: u64,
     // Not-yet-flushed bytes, written to their respective files (and the
     // buffers cleared) once `maybe_flush` decides a flush is due. Kept as
     // `Vec<u8>` rather than `String` since the raw stream can in principle
@@ -108,7 +105,6 @@ struct RecordingEntry {
     // written back out as raw bytes, never re-decoded as text.
     raw_buffer: Vec<u8>,
     plain_buffer: Vec<u8>,
-    commands_buffer: Vec<u8>,
     last_flush: Instant,
 }
 
@@ -132,20 +128,9 @@ fn flush_entry_now(entry: &mut RecordingEntry) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         entry.plain_buffer.clear();
     }
-    if !entry.commands_buffer.is_empty() {
-        entry
-            .commands_file
-            .write_all(&entry.commands_buffer)
-            .map_err(|error| error.to_string())?;
-        entry.commands_buffer.clear();
-    }
     entry.raw_file.flush().map_err(|error| error.to_string())?;
     entry
         .plain_file
-        .flush()
-        .map_err(|error| error.to_string())?;
-    entry
-        .commands_file
         .flush()
         .map_err(|error| error.to_string())?;
     entry.last_flush = Instant::now();
@@ -154,13 +139,13 @@ fn flush_entry_now(entry: &mut RecordingEntry) -> Result<(), String> {
 
 /// Flushes `entry` only once `RECORDING_FLUSH_BYTES` of combined buffered
 /// data has accumulated or `RECORDING_FLUSH_INTERVAL` has elapsed since the
-/// last flush -- the throttle described at this module's top. All three
+/// last flush -- the throttle described at this module's top. Both
 /// transcripts are flushed together (even if only one buffer crossed the
 /// threshold) so they stay time-synchronized on disk and this stays a
-/// single cheap size/time check per call rather than three independent
+/// single cheap size/time check per call rather than two independent
 /// ones.
 fn maybe_flush(entry: &mut RecordingEntry) -> Result<(), String> {
-    let buffered = entry.raw_buffer.len() + entry.plain_buffer.len() + entry.commands_buffer.len();
+    let buffered = entry.raw_buffer.len() + entry.plain_buffer.len();
     if buffered == 0 {
         return Ok(());
     }
@@ -181,7 +166,6 @@ fn recordings() -> &'static Mutex<HashMap<String, RecordingEntry>> {
 pub(crate) struct RecordingStats {
     pub raw_bytes: u64,
     pub plain_bytes: u64,
-    pub command_count: u64,
 }
 
 /// Tab ids are frontend-generated UUIDs, but this sanitizes them the same
@@ -215,14 +199,12 @@ fn unique_timestamp() -> u128 {
 fn remove_entry_files(entry: &RecordingEntry) {
     let _ = fs::remove_file(&entry.raw_path);
     let _ = fs::remove_file(&entry.plain_path);
-    let _ = fs::remove_file(&entry.commands_path);
 }
 
 fn stats_of(entry: &RecordingEntry) -> RecordingStats {
     RecordingStats {
         raw_bytes: entry.raw_bytes,
         plain_bytes: entry.plain_bytes,
-        command_count: entry.command_count,
     }
 }
 
@@ -231,14 +213,12 @@ fn stats_of(entry: &RecordingEntry) -> RecordingStats {
 /// accumulated *before* the user pressed "Start Recording"
 /// (`SshTerminalTab.output`/its ANSI-stripped form), so a recording started
 /// against an already-open session captures what was already on screen
-/// instead of only what arrives from this point on. Command detection has no
-/// equivalent history to seed from (past keystrokes were never retained),
-/// so the commands transcript always starts empty.
+/// instead of only what arrives from this point on.
 ///
 /// Any previous (unfinished, unsaved) recording still registered for this
 /// tab id is discarded first -- starting a new recording always begins a
 /// fresh transcript, matching the previous in-memory behavior of resetting
-/// `rawLog`/`plainLog`/`commandLog` to `""`.
+/// `rawLog`/`plainLog` to `""`.
 pub(crate) fn start_ssh_recording(
     tab_id: String,
     raw_seed: String,
@@ -251,11 +231,9 @@ pub(crate) fn start_ssh_recording(
     let stem = directory.join(format!("{safe_id}-{}", unique_timestamp()));
     let raw_path = stem.with_extension("raw.tmp");
     let plain_path = stem.with_extension("plain.tmp");
-    let commands_path = stem.with_extension("commands.tmp");
 
     let mut raw_file = File::create(&raw_path).map_err(|error| error.to_string())?;
     let mut plain_file = File::create(&plain_path).map_err(|error| error.to_string())?;
-    let commands_file = File::create(&commands_path).map_err(|error| error.to_string())?;
 
     raw_file
         .write_all(raw_seed.as_bytes())
@@ -269,16 +247,12 @@ pub(crate) fn start_ssh_recording(
     let entry = RecordingEntry {
         raw_path,
         plain_path,
-        commands_path,
         raw_file,
         plain_file,
-        commands_file,
         raw_bytes: raw_seed.len() as u64,
         plain_bytes: plain_seed.len() as u64,
-        command_count: 0,
         raw_buffer: Vec::new(),
         plain_buffer: Vec::new(),
-        commands_buffer: Vec::new(),
         last_flush: Instant::now(),
     };
     let stats = stats_of(&entry);
@@ -309,24 +283,6 @@ pub(crate) fn append_ssh_recording(
     entry.raw_bytes += raw_chunk.len() as u64;
     entry.plain_buffer.extend_from_slice(plain_chunk.as_bytes());
     entry.plain_bytes += plain_chunk.len() as u64;
-    maybe_flush(entry)?;
-    Ok(stats_of(entry))
-}
-
-/// Append one detected command line to the commands transcript, subject to
-/// the same buffered/throttled flush as `append_ssh_recording`.
-pub(crate) fn append_ssh_recording_command(
-    tab_id: String,
-    line: String,
-) -> Result<RecordingStats, String> {
-    let mut guard = recordings()
-        .lock()
-        .map_err(|_| "Recording registry lock was poisoned".to_string())?;
-    let entry = guard
-        .get_mut(&tab_id)
-        .ok_or_else(|| "No recording is in progress for this terminal tab".to_string())?;
-    entry.commands_buffer.extend_from_slice(line.as_bytes());
-    entry.command_count += 1;
     maybe_flush(entry)?;
     Ok(stats_of(entry))
 }
@@ -371,7 +327,6 @@ pub(crate) fn discard_ssh_recording(tab_id: String) -> Result<(), String> {
 pub(crate) struct SshLogPaths {
     pub raw: String,
     pub plain: String,
-    pub commands: String,
     pub metadata: String,
 }
 
@@ -426,12 +381,10 @@ pub(crate) fn finalize_ssh_recording(
         let stem = destination_directory.join(format!("{safe_name}-{timestamp}"));
         let raw_path = stem.with_extension("raw.log");
         let plain_path = stem.with_extension("txt");
-        let commands_path = stem.with_extension("commands.log");
         let metadata_path = stem.with_extension("meta.json");
 
         fs::copy(&entry.raw_path, &raw_path).map_err(|error| error.to_string())?;
         fs::copy(&entry.plain_path, &plain_path).map_err(|error| error.to_string())?;
-        fs::copy(&entry.commands_path, &commands_path).map_err(|error| error.to_string())?;
 
         let metadata = serde_json::json!({
             "profileName": profile_name,
@@ -440,8 +393,7 @@ pub(crate) fn finalize_ssh_recording(
             "endedAt": chrono_now_iso(),
             "rawBytes": entry.raw_bytes,
             "plainBytes": entry.plain_bytes,
-            "commandCount": entry.command_count,
-            "files": ["raw.log", "txt", "commands.log", "meta.json"],
+            "files": ["raw.log", "txt", "meta.json"],
         });
         fs::write(
             &metadata_path,
@@ -452,7 +404,6 @@ pub(crate) fn finalize_ssh_recording(
         Ok(SshLogPaths {
             raw: raw_path.display().to_string(),
             plain: plain_path.display().to_string(),
-            commands: commands_path.display().to_string(),
             metadata: metadata_path.display().to_string(),
         })
     })();

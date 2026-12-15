@@ -52,7 +52,7 @@ export function SshEntryTerminalView({ terminal, title, variant }: Props) {
     <div className="modal-cover modal-layer-top" onMouseDown={saveLogDialog.close}>
       <div className="modal log-name-modal" onMouseDown={(event) => event.stopPropagation()}>
         <h2>{t("Name SSH log package")}</h2>
-        <p>{t("Choose the base name for the raw output, text, command, and metadata files. The application removes unsafe filename characters and adds the file extensions automatically.")}</p>
+        <p>{t("Choose the base name for the raw output, text, and metadata files. The application removes unsafe filename characters and adds the file extensions automatically.")}</p>
         <form onSubmit={(event) => { event.preventDefault(); void terminal.saveLog(); }}>
           <label>
             {t("Log name")}

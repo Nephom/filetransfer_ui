@@ -3135,14 +3135,6 @@ fn append_ssh_recording(
 }
 
 #[tauri::command]
-fn append_ssh_recording_command(
-    tab_id: String,
-    line: String,
-) -> Result<recording::RecordingStats, String> {
-    recording::append_ssh_recording_command(tab_id, line)
-}
-
-#[tauri::command]
 fn stop_ssh_recording(tab_id: String) -> Result<(), String> {
     recording::stop_ssh_recording(tab_id)
 }
@@ -4466,7 +4458,6 @@ fn main() {
             save_ssh_logs,
             start_ssh_recording,
             append_ssh_recording,
-            append_ssh_recording_command,
             stop_ssh_recording,
             discard_ssh_recording,
             read_local_file,

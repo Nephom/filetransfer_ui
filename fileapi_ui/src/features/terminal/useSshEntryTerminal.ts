@@ -48,7 +48,7 @@ export type SshEntryTerminalOptions = {
   onOperationLog?: SshEntryOperationLog;
 };
 
-type SaveLogPaths = { raw: string; plain: string; commands: string; metadata: string };
+type SaveLogPaths = { raw: string; plain: string; metadata: string };
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -123,10 +123,9 @@ export function useSshEntryTerminal({
   const writeQueueRef = useRef(Promise.resolve());
   const recordingRef = useRef(false);
   const recordingStartedAtRef = useRef<number | null>(null);
-  const recordingStatsRef = useRef({ rawBytes: 0, plainBytes: 0, commandCount: 0, saved: false });
+  const recordingStatsRef = useRef({ rawBytes: 0, plainBytes: 0, saved: false });
   const recordingParserRef = useRef<RecordingPlainTranscript | null>(null);
   const recordingWriteQueueRef = useRef(Promise.resolve());
-  const shellInputRef = useRef("");
   const secretPromptRef = useRef(false);
   const lastSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const disposeRef = useRef<Promise<void> | null>(null);
@@ -147,8 +146,21 @@ export function useSshEntryTerminal({
     await recordingWriteQueueRef.current.catch(() => undefined);
     if (!recordingRef.current) return;
     recordingRef.current = false;
+    // The plain transcript buffers the current line until a newline arrives;
+    // flush the partial line so a recording stopped mid-line (a prompt has no
+    // trailing newline) does not lose it from the plain transcript.
+    const parser = recordingParserRef.current;
+    const pendingPlain = parser ? parser.pendingLine() : "";
     recordingParserRef.current = null;
     setRecording(false);
+    if (pendingPlain) {
+      recordingWriteQueueRef.current = recordingWriteQueueRef.current
+        .catch(() => undefined)
+        .then(() => invoke<RecordingStats>("append_ssh_recording", { tabId, rawChunk: "", plainChunk: pendingPlain }))
+        .then(updateRecordingStats)
+        .catch(() => undefined);
+      await recordingWriteQueueRef.current;
+    }
     await invoke("stop_ssh_recording", { tabId }).catch(() => undefined);
   }, [tabId]);
 
@@ -158,9 +170,8 @@ export function useSshEntryTerminal({
     await invoke("discard_ssh_recording", { tabId }).catch(() => undefined);
     recordingParserRef.current = null;
     recordingStartedAtRef.current = null;
-    shellInputRef.current = "";
     secretPromptRef.current = false;
-    recordingStatsRef.current = { rawBytes: 0, plainBytes: 0, commandCount: 0, saved: false };
+    recordingStatsRef.current = { rawBytes: 0, plainBytes: 0, saved: false };
     setRecordingRawBytes(0);
     setRecordingPlainBytes(0);
     setSavedLogPaths([]);
@@ -180,7 +191,6 @@ export function useSshEntryTerminal({
     connectedProfileRef.current = null;
     lastSizeRef.current = null;
     secretPromptRef.current = false;
-    shellInputRef.current = "";
     outputRef.current = appendSshTabOutput(outputRef.current, `${SSH_SESSION_BOUNDARY_GUARD}\n${message}\n`);
     const terminal = liveTerminal();
     resetTerminalConnection(terminal);
@@ -306,23 +316,6 @@ export function useSshEntryTerminal({
         .catch(() => undefined)
         .then(() => invoke<void>("ssh_write", { sessionId: currentSessionId, data }))
         .catch((error) => { setNotice(translationRef.current("Terminal input failed: {{error}}", { error: formatUiError(error, translationRef.current) })); });
-      if (recordingRef.current && !secretPromptRef.current) {
-        if (data === "\r" || data === "\n") {
-          if (shellInputRef.current.trim()) {
-            const line = `[${new Date().toISOString()}] ${shellInputRef.current}\n`;
-            recordingWriteQueueRef.current = recordingWriteQueueRef.current
-              .catch(() => undefined)
-              .then(() => invoke<RecordingStats>("append_ssh_recording_command", { tabId, line }))
-              .then(updateRecordingStats)
-              .catch(() => undefined);
-          }
-          shellInputRef.current = "";
-        } else if (data === "\u007f") {
-          shellInputRef.current = shellInputRef.current.slice(0, -1);
-        } else if (!data.startsWith("\u001b")) {
-          shellInputRef.current += data;
-        }
-      }
     },
     onResize: (_tabId, cols, rows) => reportSize(cols, rows),
     onNotice: setNotice,
@@ -482,7 +475,7 @@ export function useSshEntryTerminal({
     setNotice(translationRef.current("Recording stopped"));
     const stats = recordingStatsRef.current;
     const startedAt = recordingStartedAtRef.current;
-    logRef.current?.("ssh_recording", "stopped", stoppedSessionId || tabId, "LOCAL recording buffer", JSON.stringify({ operationId: tabId, recordingId: tabId, sessionId: stoppedSessionId, startedAt: startedAt ? new Date(startedAt).toISOString() : null, endedAt: new Date().toISOString(), rawBytes: stats.rawBytes, commandCount: stats.commandCount, durationMs: startedAt ? Date.now() - startedAt : undefined }), "INFO");
+    logRef.current?.("ssh_recording", "stopped", stoppedSessionId || tabId, "LOCAL recording buffer", JSON.stringify({ operationId: tabId, recordingId: tabId, sessionId: stoppedSessionId, startedAt: startedAt ? new Date(startedAt).toISOString() : null, endedAt: new Date().toISOString(), rawBytes: stats.rawBytes, durationMs: startedAt ? Date.now() - startedAt : undefined }), "INFO");
   };
 
   const hasRecordedOutput = recordingRawBytes > 0 || recordingPlainBytes > 0;
@@ -519,12 +512,12 @@ export function useSshEntryTerminal({
         destinationPath: saveLogDestination,
         startedAtIso: recordingStartedAtRef.current ? new Date(recordingStartedAtRef.current).toISOString() : null,
       });
-      const packagePaths = [paths.raw, paths.plain, paths.commands, paths.metadata];
+      const packagePaths = [paths.raw, paths.plain, paths.metadata];
       setSavedLogPaths(packagePaths);
       recordingStatsRef.current = { ...recordingStatsRef.current, saved: true };
       setSaveLogNameOpen(false);
       setNotice(translationRef.current("Log saved"));
-      logRef.current?.("ssh_recording", "saved", name, `LOCAL: ~/${saveLogDestination || ""}`, JSON.stringify({ operationId: tabId, recordingId: tabId, sessionId: sessionIdRef.current, packagePaths, durationMs: Math.round(performance.now() - started), rawBytes: stats.rawBytes, commandCount: stats.commandCount }), "INFO");
+      logRef.current?.("ssh_recording", "saved", name, `LOCAL: ~/${saveLogDestination || ""}`, JSON.stringify({ operationId: tabId, recordingId: tabId, sessionId: sessionIdRef.current, packagePaths, durationMs: Math.round(performance.now() - started), rawBytes: stats.rawBytes }), "INFO");
     } catch (error) {
       setNotice(translationRef.current("Unable to save log: {{error}}", { error: formatUiError(error, translationRef.current) }));
       logRef.current?.("ssh_recording", "save_failed", name, `LOCAL: ~/${saveLogDestination || ""}`, JSON.stringify({ operationId: tabId, recordingId: tabId, durationMs: Math.round(performance.now() - started), failureType: "save", errorMessage: errorText(error) }), "ERROR");

@@ -71,7 +71,7 @@ const fields = (record: OperationLogRecord, t: TFunction) => {
   const keys = [
     "entryName", "source", "destination", "cols", "rows", "byteCount", "durationMs",
     "vmCount", "filePath", "target", "phase", "failureType", "errorMessage", "error",
-    "message", "rawBytes", "commandCount", "recoverable", "needsUserAction",
+    "message", "rawBytes", "recoverable", "needsUserAction",
   ];
   return keys
     .filter((key) => merged[key] !== undefined && !hiddenKeys.has(key))

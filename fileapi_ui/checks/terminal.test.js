@@ -23,16 +23,33 @@ const key = (changes = {}) => ({
 
 test("recording plain transcript expands tabs and removes split VT sequences", () => {
   const parser = new utils.RecordingPlainTranscript();
-  assert.equal(parser.consume("plat\tfre\u001b[1"), "plat    fre");
-  assert.equal(parser.consume("P u\u001b]0;title"), " u");
-  assert.equal(parser.consume("\u0007read\n"), "read\n");
+  // The line buffer only emits at a newline, so the split sequence leaves
+  // nothing on the wire yet but the tab still expands inside the buffer.
+  assert.equal(parser.consume("plat\tfre\u001b[1"), "");
+  assert.equal(parser.consume("P u\u001b]0;title"), "");
+  assert.equal(parser.consume("\u0007read\n"), "plat    fre uread\n");
 });
 
 test("recording plain transcript keeps raw recording behavior isolated", () => {
   const parser = new utils.RecordingPlainTranscript();
-  assert.equal(parser.consume("one\r\ntwo\u001b[2"), "one\ntwo");
-  assert.equal(parser.consume("Kthree"), "three");
+  assert.equal(parser.consume("one\r\ntwo\u001b[2"), "one\n");
+  assert.equal(parser.consume("Kthree\n"), "three\n");
   assert.equal(utils.stripAnsi("one\u001b[1Ptwo"), "onetwo");
+});
+
+test("recording plain transcript reflects shell line editing without overlap", () => {
+  const parser = new utils.RecordingPlainTranscript();
+  // The shell echoes a recalled history line, the user deletes its last
+  // character with readline's `\b \b` (cursor left, overwrite with space,
+  // cursor left) and types the replacement: the transcript must show the
+  // final line, not the old line with the new characters appended on top.
+  assert.equal(parser.consume("pmci spdm auth 123 0xb8 1 0"), "");
+  assert.equal(parser.consume("\b \b124\r\n"), "pmci spdm auth 123 0xb8 1 124\n");
+  // In-place overwrite after a left-arrow move replaces, never appends:
+  // cursor lands on 'e' (index 4), X and Y overwrite 'e' and 'f'.
+  assert.equal(parser.consume("abcdef\u001b[D\u001b[DXY\n"), "abcdXY\n");
+  // A redraw that returns to column 0 overwrites the previous content.
+  assert.equal(parser.consume("old line\rnew\n"), "new line\n");
 });
 
 // Small state/effect/ref runner: dependency changes clean up effects, not persistent refs.
@@ -166,11 +183,10 @@ async function harness(t, { connect = "a-session", keepAliveRegister, clearKeepA
       if (command === "pick_local_directory") return picker;
       if (command === "ssh_connect") return connectResult;
       if (command === "ssh_disconnect") return disconnectResult;
-      if (command === "save_ssh_logs") return { raw: "raw", plain: "plain", commands: "commands", metadata: "metadata" };
+      if (command === "save_ssh_logs") return { raw: "raw", plain: "plain", metadata: "metadata" };
       if (command === "ssh_upload_clipboard_image") return typeof clipboardUploadResult === "function" ? clipboardUploadResult(args) : clipboardUploadResult;
-      if (command === "start_ssh_recording") return { rawBytes: 20, plainBytes: 18, commandCount: 0 };
-      if (command === "append_ssh_recording") return { rawBytes: 40, plainBytes: 36, commandCount: 0 };
-      if (command === "append_ssh_recording_command") return { rawBytes: 40, plainBytes: 36, commandCount: 1 };
+      if (command === "start_ssh_recording") return { rawBytes: 20, plainBytes: 18 };
+      if (command === "append_ssh_recording") return { rawBytes: 40, plainBytes: 36 };
     } },
   };
   const globals = {
@@ -1033,17 +1049,19 @@ test("recording output is appended through the disk-backed recording command", a
   assert.equal(h.ctl.recording, true);
   assert.equal(h.ctl.status, "Recording");
   const started = h.calls.find(({ command }) => command === "start_ssh_recording");
-  h.bridge.onOutput("x", { sessionId: "a-session", requestId: h.requestId(), data: "recorded output" });
+  // The plain transcript buffers a line until its newline, so the output
+  // carries one to be flushed; the raw transcript is always appended as-is.
+  h.bridge.onOutput("x", { sessionId: "a-session", requestId: h.requestId(), data: "recorded output\n" });
   await h.settle();
   const recordingCall = h.calls.find(({ command }) => command === "append_ssh_recording");
   assert.ok(recordingCall);
   assert.equal(recordingCall.args.tabId, started.args.tabId);
-  assert.equal(recordingCall.args.rawChunk, "recorded output");
-  assert.equal(recordingCall.args.plainChunk, "recorded output");
+  assert.equal(recordingCall.args.rawChunk, "recorded output\n");
+  assert.equal(recordingCall.args.plainChunk, "recorded output\n");
   assert.ok(h.logs.some(([operation, status]) => operation === "ssh_recording" && status === "started"));
 });
 
-test("Record needs a live session, and typed commands are recorded without secrets", async (t) => {
+test("Record needs a live session, and the commands transcript is gone", async (t) => {
   const h = await harness(t);
   await h.ctl.disconnect();
   await h.settle();
@@ -1058,13 +1076,11 @@ test("Record needs a live session, and typed commands are recorded without secre
   const type = (...keys) => { for (const typed of keys) h.terminal._core.coreService.triggerDataEvent(typed, true); };
   type("l", "s", "\r");
   await h.settle();
-  const command = h.calls.find(({ command: name }) => name === "append_ssh_recording_command");
-  assert.ok(command);
-  assert.match(command.args.line, /^\[\d{4}-.*\] ls\n$/);
+  assert.equal(h.calls.some(({ command: name }) => name === "append_ssh_recording_command"), false, "the commands transcript was removed");
   h.bridge.onOutput("x", { sessionId: "again", requestId: h.requestId(), data: "Password: " });
   type("h", "u", "n", "t", "e", "r", "2", "\r");
   await h.settle();
-  assert.equal(h.calls.filter(({ command: name }) => name === "append_ssh_recording_command").length, 1, "text typed at a password prompt is not recorded");
+  assert.equal(h.calls.some(({ command: name }) => name === "append_ssh_recording_command"), false, "no command transcript even outside a password prompt");
   assert.deepEqual(h.sent.map(({ args }) => args.data).slice(0, 3), ["l", "s", "\r"], "everything typed still reaches the session");
 });
 
@@ -1113,7 +1129,7 @@ test("Save Log picker always starts at HOME; empty HOME selection is not cancell
   assert.equal(save.args.profileName, "My log");
   assert.equal(save.args.host, "host");
   assert.equal(h.ctl.saveLogDialog.open, false);
-  assert.deepEqual(h.ctl.savedLogPaths, ["raw", "plain", "commands", "metadata"]);
+  assert.deepEqual(h.ctl.savedLogPaths, ["raw", "plain", "metadata"]);
   assert.equal(h.ctl.hasUnsavedRecording(), false, "a saved recording no longer blocks closing");
   assert.equal(h.states.at(-1).recordingUnsaved, false);
   assert.ok(h.logs.some(([operation, status]) => operation === "ssh_recording" && status === "saved"));
@@ -1137,7 +1153,7 @@ test("Save Log passes every kind of destination to save, and no picker opens for
     assert.equal(save.args.destinationPath, destination);
     assert.equal(save.args.profileName, "Server");
     assert.equal(h.ctl.saveLogDialog.open, false);
-    assert.deepEqual(h.ctl.savedLogPaths, ["raw", "plain", "commands", "metadata"]);
+    assert.deepEqual(h.ctl.savedLogPaths, ["raw", "plain", "metadata"]);
   }
   // Nothing recorded yet: Save Log does nothing.
   const empty = await harness(t);
