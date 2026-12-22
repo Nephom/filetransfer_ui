@@ -1728,11 +1728,46 @@ fn local_transfer_path(old_path: String, new_path: String) -> Result<LocalTransf
         }
     }
 
-    if source_can_write && std::fs::rename(&source, &destination).is_ok() {
-        return Ok(LocalTransferResult {
-            path: local_transfer_display_path(&destination)?,
-            moved: true,
-        });
+    // Retry mechanism for race conditions: if rename fails due to destination existing,
+    // regenerate a unique name and try again
+    let mut attempt = 1;
+    let max_attempts = 10;
+    
+    while attempt <= max_attempts {
+        if source_can_write {
+            match std::fs::rename(&source, &destination) {
+                Ok(_) => {
+                    return Ok(LocalTransferResult {
+                        path: local_transfer_display_path(&destination)?,
+                        moved: true,
+                    });
+                }
+                Err(e) => {
+                    // Check if error is due to destination already exists
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        // Generate new unique name
+                        let name = destination
+                            .file_name()
+                            .and_then(|value| value.to_str())
+                            .ok_or_else(|| "Invalid local path".to_string())?
+                            .to_string();
+                        let parent = destination
+                            .parent()
+                            .ok_or_else(|| "Invalid local path".to_string())?
+                            .to_path_buf();
+                        
+                        destination = parent.join(dedupe_candidate_name(&name, attempt));
+                        attempt += 1;
+                        continue;
+                    } else {
+                        // Other error, break and fall through to copy
+                        break;
+                    }
+                }
+            }
+        } else {
+            break;
+        }
     }
 
     copy_local_entry(&source, &destination)?;

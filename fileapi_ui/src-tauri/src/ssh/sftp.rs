@@ -528,11 +528,51 @@ pub async fn rename_path(
             attempt += 1;
         }
     }
-    let result = connection
-        .sftp
-        .rename(old_path.clone(), final_path.clone())
-        .await
-        .map_err(|error| error.to_string());
+    // Retry mechanism for race conditions: if rename fails due to destination existing,
+    // regenerate a unique name and try again
+    let mut attempt = 1;
+    let max_attempts = 10;
+    
+    let result = loop {
+        match connection.sftp.rename(old_path.clone(), final_path.clone()).await {
+            Ok(_) => break Ok(()),
+            Err(e) => {
+                // Check if error is due to destination already exists
+                let error_str = e.to_string().to_lowercase();
+                if error_str.contains("already exists") || error_str.contains("file exists") {
+                    if attempt >= max_attempts {
+                        break Err(e);
+                    }
+                    
+                    // Generate new unique name
+                    let name = final_path
+                        .rsplit('/')
+                        .next()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "Invalid remote path".to_string())?
+                        .to_string();
+                    let parent = final_path
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent)
+                        .unwrap_or("")
+                        .to_string();
+                    
+                    let candidate_name = crate::dedupe_candidate_name(&name, attempt);
+                    final_path = if parent.is_empty() {
+                        format!("/{candidate_name}")
+                    } else {
+                        format!("{parent}/{candidate_name}")
+                    };
+                    
+                    attempt += 1;
+                    continue;
+                } else {
+                    // Other error, break and return
+                    break Err(e);
+                }
+            }
+        }
+    }.map_err(|error| error.to_string());
     match &result {
         Ok(()) => crate::oplog::log(
             "INFO",
