@@ -3,28 +3,28 @@
 The repository root contains the manually maintained release metadata:
 
 ```text
- VERSION       4.0.5
- RELEASE_DATE  2026-11-24
+ VERSION       4.0.7
+ RELEASE_DATE  2026-12-22
 ```
 
 The application appends the current short Git commit when the source is a Git checkout. For example:
 
 ```text
-4.0.5-<short-commit> (2026-11-24)
+4.0.7-pre<short-commit> (2026-12-22)
 ```
 
 If the source archive does not contain `.git`, the base version and release date remain valid:
 
 ```text
-4.0.5 (2026-11-24)
+4.0.7 (2026-12-22)
 ```
 
 The web UI version is resolved by the running server from the environment variable `APP_VERSION_CHANNEL`:
 
 | Value | Shown version |
 | --- | --- |
-| `pre` (default) | `4.0.5-pre<short-commit> (2026-11-24)` |
-| `ga` | `4.0.5 (2026-11-24)` |
+| `pre` (default) | `4.0.7-pre<short-commit> (2026-12-22)` |
+| `ga` | `4.0.7 (2026-12-22)` |
 
 `./build.sh upgrade [pre|ga]` saves the chosen value in the local, untracked `.env`; restart the service afterwards (`./restart.sh`, or `./start.sh` when it is stopped). `./build.sh upgrade` without a channel leaves the saved value unchanged.
 
