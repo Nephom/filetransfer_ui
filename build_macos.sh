@@ -131,7 +131,11 @@ ensure_llvm_and_nsis() {
 prepare_self_signing() {
   rm -rf "$SIGNING_ROOT"
   mkdir -p "$SIGNING_ROOT"
-  run openssl req -x509 -newkey rsa:3072 -nodes \
+  local req_args=(req -x509 -newkey rsa:3072 -nodes)
+  if openssl req -help 2>&1 | grep -w -- '-quiet' >/dev/null; then
+    req_args+=(-quiet)
+  fi
+  run openssl "${req_args[@]}" \
     -keyout "$SIGNING_KEY" \
     -out "$SIGNING_CERT" \
     -days 1825 \
@@ -267,6 +271,7 @@ install_server_dependencies() {
   (
     cd "$ROOT_DIR" &&
       run npm ci --ignore-scripts --include=optional --include=dev &&
+      run node scripts/prepare-sqlite3.js &&
       run npm rebuild --foreground-scripts &&
       node -e 'for (const name of ["bcrypt", "sqlite3", "ssh2", "ws", "esbuild"]) require.resolve(name);' &&
       run npm run check:native &&
@@ -310,8 +315,6 @@ build_windows() {
   assert_versions
   install_desktop_dependencies
   install_server_dependencies
-  run npm run build --prefix "$DESKTOP_ROOT"
-  ensure_webview_runtime
   prepare_self_signing
 
   BUILD_CONFIG="$DESKTOP_ROOT/src-tauri/nfterm-macos-build-$$.json"
@@ -342,6 +345,7 @@ NODE
   rm -f "$output"/*-setup.exe
 
   export RUSTFLAGS="${RUSTFLAGS:-} -C linker=$(brew --prefix lld)/bin/lld-link"
+  # Tauri's beforeBuildCommand runs the desktop checks and Vite build once.
   (cd "$DESKTOP_ROOT" && run npm run tauri -- build --runner cargo-xwin --target "$WINDOWS_TARGET" --bundles nsis --config "$BUILD_CONFIG")
 
   local installer="$output/nFterm_${VITE_APP_VERSION}_x64-setup.exe"

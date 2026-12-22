@@ -299,6 +299,7 @@ install_server_node_dependencies() {
   (
     cd "$ROOT_DIR" &&
       npm ci --ignore-scripts --include=optional --include=dev &&
+      node scripts/prepare-sqlite3.js &&
       npm rebuild --foreground-scripts &&
       node -e 'for (const name of ["bcrypt", "sqlite3", "ssh2", "ws", "esbuild"]) require.resolve(name);' &&
       npm run check:native

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import childProcess from "node:child_process";
 
-const rootDir = path.resolve(__dirname, "..");
+const rootDir = path.resolve(import.meta.dirname, "..");
 const readRootValue = (name: string) => fs.readFileSync(path.join(rootDir, name), "utf8").trim();
 const gitCommit = process.env.GIT_COMMIT || childProcess.execFileSync("git", ["-C", rootDir, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
 const baseVersion = readRootValue("VERSION");
@@ -15,6 +15,17 @@ const resolvedVersion = process.env.VITE_APP_VERSION_DISPLAY || `${appVersion} (
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+          ],
+        },
+      },
+    },
+  },
   clearScreen: false,
   server: {
     host: "127.0.0.1",

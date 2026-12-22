@@ -9,6 +9,8 @@ const sourceRoot = fileURLToPath(new URL("../src/", import.meta.url));
 // Run the production TypeScript with explicit native/browser replacements.
 // Each load has its own module cache, so tests do not share hook/module state.
 export function loadTypeScript(path, { mocks = {}, globals = {}, importMeta } = {}) {
+  // Keep tests that omit storage isolated from Node's global Web Storage getter.
+  const browserGlobals = { localStorage: undefined, ...globals };
   const cache = new Map();
   const load = (filename) => {
     if (cache.has(filename)) return cache.get(filename).exports;
@@ -54,8 +56,8 @@ export function loadTypeScript(path, { mocks = {}, globals = {}, importMeta } = 
         }],
       },
     }).outputText;
-    const execute = new Function("require", "module", "exports", "__testImportMeta", ...Object.keys(globals), compiled);
-    execute(require, module, module.exports, importMeta, ...Object.values(globals));
+    const execute = new Function("require", "module", "exports", "__testImportMeta", ...Object.keys(browserGlobals), compiled);
+    execute(require, module, module.exports, importMeta, ...Object.values(browserGlobals));
     return module.exports;
   };
   return load(resolve(sourceRoot, path));

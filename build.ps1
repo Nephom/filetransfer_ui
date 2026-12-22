@@ -442,6 +442,7 @@ for (const name of Object.keys(pkg.dependencies)) require.resolve(name, { paths:
 function Install-ServerDependencies {
     Write-Host "Installing and verifying server/browser dependencies..."
     Invoke-Native "npm.cmd" @("ci", "--ignore-scripts", "--include=optional", "--include=dev", "--prefix", $Root)
+    Invoke-Native "node" @((Join-Path $Root "scripts\prepare-sqlite3.js"))
     Invoke-Native "npm.cmd" @("rebuild", "--foreground-scripts", "--prefix", $Root)
     Invoke-Native "npm.cmd" @("run", "check:native", "--prefix", $Root)
 
