@@ -48,6 +48,7 @@ const { listModels } = require('./ai/openai-compatible');
 const { AnalysisQueue } = require('./ai/analysis-queue');
 const { DEFAULT_SYSTEM_PROMPT } = require('./ai/prompt');
 const { SecretStore } = require('./terminal/secret-store');
+const { lazyJsonParser } = require('./utils/lazy-json-parser');
 const { HostKeyStore } = require('./terminal/host-key-store');
 const { TargetStore } = require('./terminal/target-store');
 const { SshSessionManager } = require('./terminal/ssh-session');
@@ -569,7 +570,7 @@ app.post('/auth/login', (req, res, next) => {
   } else {
     next();
   }
-}, async (req, res) => {
+}, lazyJsonParser({ limit: '10kb' }), async (req, res) => {
   try {
     const { username, password } = req.body;
 
@@ -3234,6 +3235,25 @@ app.post('/api/admin/service/restart', requireAdmin, async (req, res) => {
     await pidManager.releaseLock();
     res.status(500).json({ error: '服務重啟失敗，請檢查日誌' });
   }
+});
+
+// Global error handling middleware for JSON parse errors and other middleware errors
+// This ensures all errors return JSON responses instead of HTML
+app.use((err, req, res, next) => {
+  // Handle JSON parse errors from body-parser
+  if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({
+      error: 'Invalid JSON in request body',
+      message: err.message
+    });
+  }
+  
+  // Handle other errors
+  console.error('Unhandled error:', err);
+  res.status(err.status || 500).json({
+    error: err.message || 'Internal Server Error',
+    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
+  });
 });
 
 
