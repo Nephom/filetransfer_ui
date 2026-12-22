@@ -1318,8 +1318,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
   };
 
   // Every REST call to the API Server goes through here. The backend signs
-  // its JWTs with a fixed 24h lifetime (see src/backend/auth/auth.js and
-  // src/backend/server.js) and exposes no refresh-token endpoint, so a
+  // its JWTs with a fixed 24h lifetime (see src/backend/server.js) and exposes no refresh-token endpoint, so a
   // long-running desktop session eventually gets a 401 on an otherwise
   // completely normal request. Before this fix (#233) that 401 just became
   // a visible error message while `session.token` stayed non-empty --

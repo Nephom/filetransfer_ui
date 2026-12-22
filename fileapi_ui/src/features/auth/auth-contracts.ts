@@ -1,6 +1,6 @@
 // Pure helpers for reasoning about the lifetime of the JWT the backend
-// hands back from POST /auth/login (see src/backend/auth/auth.js and
-// src/backend/server.js, both of which sign with `{ expiresIn: '24h' }`).
+// hands back from POST /auth/login (see src/backend/server.js, which signs
+// with `{ expiresIn: '24h' }`).
 // No React state, no side effects -- matches the "*-contracts.ts" file
 // kind documented on the main.tsx refactor (see GitHub issue #228's
 // "Design pattern used in every phase" section).
