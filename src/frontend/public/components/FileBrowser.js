@@ -1,4 +1,5 @@
 import React from 'react';
+import { readDirectory, appendPage } from './directory-pages.js';
 import WebQueueStore from '../queue/store.js';
 import VirtualFileList from './VirtualFileList.js';
 import PaneWorkspace from './PaneWorkspace.js';
@@ -120,6 +121,9 @@ const collectDroppedUpload = async (dataTransfer) => {
 };
 
 export default function FileBrowser({ token, user, onLogout }) {
+    const [page, setPage] = React.useState(null);
+    const paging = React.useRef(null);
+    const treeRequests = React.useRef(new Map());
     const [files, setFiles] = React.useState([]);
     const [locations, setLocations] = React.useState([]);
     const [locationId, setLocationId] = React.useState('');
@@ -215,7 +219,7 @@ export default function FileBrowser({ token, user, onLogout }) {
     const authHeaders = headersForLocation(locationId);
     const locationRevision = locations.find(location => location.id === locationId)?.revision;
     const isCurrentLocation = (id, revision) => locationsRef.current.some(location => location.id === id && location.revision === revision);
-    const sortedFiles = React.useMemo(() => sortFiles(files, sortKey, sortDirection), [files, sortKey, sortDirection]);
+    const sortedFiles = React.useMemo(() => searching ? sortFiles(files, sortKey, sortDirection) : files, [files, searching, sortKey, sortDirection]);
     // Column-header sorting: clicking the active column flips the direction,
     // clicking another column starts that column in ascending order.
     const toggleSort = (key) => {
@@ -328,22 +332,19 @@ export default function FileBrowser({ token, user, onLogout }) {
         }
     };
 
-    const loadFiles = async (path = currentPath, requestedLocationId = locationId, { forceReload = false } = {}) => {
+    const loadFiles = async (path = currentPath, requestedLocationId = locationId) => {
         const request = requestGate.current.begin();
+        setPage(null);
         setLoading(true); setError(''); setContext(null); setModal(null); setSelected([]); setFiles([]);
         selectionAnchor.current = null;
         try {
-            const response = await fetch(`/api/files?path=${encodeURIComponent(path)}&sort=${encodeURIComponent(sortKey)}&order=${sortDirection}`, {
-                headers: headersForLocation(requestedLocationId),
-                signal: request.signal,
-                ...(forceReload ? { cache: 'no-store' } : {})
-            });
-            if (!response.ok) throw new Error('Unable to load this folder.');
-            const data = await response.json();
+            const data = await readDirectory({ path, sort: sortKey, order: sortDirection,
+                headers: headersForLocation(requestedLocationId), signal: request.signal });
             if (!request.current()) return;
-            setFiles((data.files || []).filter((file) => file && file.name));
-            setCurrentPath(data.currentPath || '');
-            setDisplayPath(data.currentPath || '/');
+            setFiles(data.files);
+            setPage(data.nextOffset ? { nextOffset: data.nextOffset, total: data.total, request } : null);
+            setCurrentPath(data.path);
+            setDisplayPath(data.path || '/');
             setSearching(false); setSearch(''); setSelected([]);
         } catch (requestError) {
             if (request.current()) setError(requestError.message);
@@ -352,12 +353,31 @@ export default function FileBrowser({ token, user, onLogout }) {
         }
     };
 
+    const loadMore = async (all = false) => {
+        if (!page?.request.current() || paging.current === page) return;
+        paging.current = page;
+        setError('');
+        try {
+            const data = await readDirectory({ path: currentPath, sort: sortKey, order: sortDirection,
+                headers: headersForLocation(locationId), signal: page.request.signal, offset: page.nextOffset, all });
+            if (!page.request.current()) return;
+            const combined = appendPage(files, data.files);
+            setFiles(combined);
+            setPage(data.nextOffset ? { ...page, nextOffset: data.nextOffset, total: data.total } : null);
+            if (all) setSelected(combined.map(itemKey));
+        } catch (error) {
+            if (page.request.current()) setError(error.message);
+        } finally {
+            if (paging.current === page) paging.current = null;
+        }
+    };
+
     // Re-fetch the current directory whenever the sort selection changes so the
     // server returns items already ordered (pagination stays correct). The
     // requestGate cancels any in-flight listing request, so rapid sort toggling
     // cannot interleave stale responses.
     React.useEffect(() => {
-        if (loading || files.length === 0) return;
+        if (searching || loading || files.length === 0) return;
         void loadFiles(currentPath, locationId);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [sortKey, sortDirection]);
@@ -378,7 +398,7 @@ export default function FileBrowser({ token, user, onLogout }) {
             });
             if (!response.ok) throw new Error('Unable to refresh this folder.');
             if (!current()) return;
-            await loadFiles(refreshPath, refreshLocationId, { forceReload: true });
+            await loadFiles(refreshPath, refreshLocationId);
         } catch (requestError) {
             if (!current()) return;
             setError(requestError.message);
@@ -391,16 +411,19 @@ export default function FileBrowser({ token, user, onLogout }) {
         return { ...node, children: node.children.map((child) => updateTreeNode(child, targetPath, update)) };
     };
 
-    const loadTreeChildren = async (requestedLocationId, path, force = false) => {
+    const loadTreeChildren = async (requestedLocationId, path, force = false, offset = 0) => {
         const targetPath = normalisePath(path);
         const session = sessionRef.current;
         const current = requestGate.current.capture();
         const headers = headersForLocation(requestedLocationId);
         const revision = headers['X-Location-Revision'];
+        const key = JSON.stringify([requestedLocationId, targetPath]);
+        const request = Symbol();
+        treeRequests.current.set(key, request);
         try {
-            const response = await fetch(`/api/files?path=${encodeURIComponent(targetPath)}`, { headers, signal: session.controller.signal });
-            if (!response.ok) throw new Error('Unable to load folders.');
-            const data = await response.json();
+            const data = await readDirectory({ path: targetPath, sort: 'name', order: 'asc',
+                folders: true, offset, headers, signal: session.controller.signal });
+            if (treeRequests.current.get(key) !== request) return;
             if (!session.active || !isCurrentLocation(requestedLocationId, revision)) return;
             const children = (data.files || [])
                 .filter((file) => file && file.name && file.isDirectory)
@@ -411,11 +434,14 @@ export default function FileBrowser({ token, user, onLogout }) {
                 [requestedLocationId]: updateTreeNode(
                     current[requestedLocationId] || { path: '', name: '/', expanded: true, loaded: false, children: [] },
                     targetPath,
-                    (node) => ({ ...node, expanded: true, loaded: true, children })
+                    (node) => ({ ...node, expanded: offset ? node.expanded : true, loaded: true,
+                        nextOffset: data.nextOffset, children: offset ? appendPage(node.children, children) : children })
                 )
             }));
         } catch (requestError) {
-            if (!force && session.active && current() && isCurrentLocation(requestedLocationId, revision)) setError(requestError.message);
+            if (!force && treeRequests.current.get(key) === request && session.active && current() && isCurrentLocation(requestedLocationId, revision)) setError(requestError.message);
+        } finally {
+            if (treeRequests.current.get(key) === request) treeRequests.current.delete(key);
         }
     };
 
@@ -461,7 +487,7 @@ export default function FileBrowser({ token, user, onLogout }) {
     React.useEffect(() => {
         if (!locationId) {
             requestGate.current.invalidate();
-            setFiles([]); setSelected([]); setLoading(false); setModal(null); setContext(null);
+            setPage(null); setFiles([]); setSelected([]); setLoading(false); setModal(null); setContext(null);
             setCurrentPath(''); setDisplayPath('/'); setSearch(''); setSearching(false);
             return;
         }
@@ -518,7 +544,7 @@ export default function FileBrowser({ token, user, onLogout }) {
     const selectLocation = (nextLocationId, path = '') => {
         requestGate.current.invalidate();
         navigationPathRef.current = path;
-        setModal(null); setFiles([]); setTransferStatus('');
+        setPage(null); setModal(null); setFiles([]); setTransferStatus('');
         if (nextLocationId === locationId) {
             setCurrentPath('');
             setDisplayPath('/');
@@ -735,6 +761,7 @@ export default function FileBrowser({ token, user, onLogout }) {
         const query = search.trim();
         if (!query) return loadFiles(searching ? pathBeforeSearch : currentPath);
         const request = requestGate.current.begin();
+        setPage(null);
         setLoading(true); setError(''); setContext(null); setModal(null); setSelected([]); setFiles([]);
         selectionAnchor.current = null;
         try {
@@ -775,7 +802,7 @@ export default function FileBrowser({ token, user, onLogout }) {
         selectionAnchor.current = key;
         setSelected([key]);
     };
-    const selectAll = () => setSelected(selected.length === files.length ? [] : files.map(itemKey));
+    const selectAll = () => page ? loadMore(true) : setSelected(selected.length === files.length ? [] : files.map(itemKey));
 
     const downloadBlob = (blob, name) => {
         const url = URL.createObjectURL(blob); const anchor = document.createElement('a');
@@ -1788,12 +1815,12 @@ export default function FileBrowser({ token, user, onLogout }) {
 
      const renderTree = (requestedLocationId = locationId, onChooseDestination) => {
          const tree = locationTrees[requestedLocationId] || { path: '', name: '/', expanded: true, loaded: false, children: [] };
-         return <FolderTree node={tree} currentPath={requestedLocationId === locationId ? currentPath : ''} dragItems={dragItems} dropTarget={dropTarget} onChooseDestination={onChooseDestination} onToggle={(node) => toggleFolder(requestedLocationId, node)} onNavigate={(path) => selectLocation(requestedLocationId, path)} onDragOver={(event, node) => { if (isExternalFileDrag(event)) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'copy'; setDropTarget(node.path); return; } if (isValidMoveTarget(dragItems, node.path, requestedLocationId)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(node.path); scheduleTreeExpand(requestedLocationId, node); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event, node) => { if (isExternalFileDrag(event)) { void handleExternalDrop(event); return; } event.preventDefault(); endDrag(); moveItems(dragItems, node.path, requestedLocationId); }} />;
+         return <FolderTree node={tree} currentPath={requestedLocationId === locationId ? currentPath : ''} dragItems={dragItems} dropTarget={dropTarget} onChooseDestination={onChooseDestination} onMore={node => loadTreeChildren(requestedLocationId, node.path, false, node.nextOffset)} onToggle={(node) => toggleFolder(requestedLocationId, node)} onNavigate={(path) => selectLocation(requestedLocationId, path)} onDragOver={(event, node) => { if (isExternalFileDrag(event)) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'copy'; setDropTarget(node.path); return; } if (isValidMoveTarget(dragItems, node.path, requestedLocationId)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(node.path); scheduleTreeExpand(requestedLocationId, node); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event, node) => { if (isExternalFileDrag(event)) { void handleExternalDrop(event); return; } event.preventDefault(); endDrag(); moveItems(dragItems, node.path, requestedLocationId); }} />;
       };
       const renderLocationTree = (requestedLocationId) => {
           const tree = locationTrees[requestedLocationId];
           if (!tree || !tree.loaded) return <span className="tree-loading">Loading folders...</span>;
-          return <div className="tree-children">{tree.children.map((node) => <FolderTree key={node.path} node={node} currentPath={requestedLocationId === locationId ? currentPath : ''} dragItems={dragItems} dropTarget={dropTarget} onToggle={(child) => toggleFolder(requestedLocationId, child)} onNavigate={(path) => selectLocation(requestedLocationId, path)} onDragOver={(event, child) => { if (isValidMoveTarget(dragItems, child.path, requestedLocationId)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(child.path); scheduleTreeExpand(requestedLocationId, child); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event, child) => { event.preventDefault(); endDrag(); moveItems(dragItems, child.path, requestedLocationId); }} />)}</div>;
+          return <div className="tree-children">{tree.children.map((node) => <FolderTree key={node.path} node={node} currentPath={requestedLocationId === locationId ? currentPath : ''} dragItems={dragItems} dropTarget={dropTarget} onMore={node => loadTreeChildren(requestedLocationId, node.path, false, node.nextOffset)} onToggle={(child) => toggleFolder(requestedLocationId, child)} onNavigate={(path) => selectLocation(requestedLocationId, path)} onDragOver={(event, child) => { if (isValidMoveTarget(dragItems, child.path, requestedLocationId)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(child.path); scheduleTreeExpand(requestedLocationId, child); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event, child) => { event.preventDefault(); endDrag(); moveItems(dragItems, child.path, requestedLocationId); }} />)}{tree.nextOffset > 0 && <button className="tree-folder" onClick={() => loadTreeChildren(requestedLocationId, '', false, tree.nextOffset)}>Load more folders</button>}</div>;
        };
         const renderQueueItem = (item) => <li key={item.id} className={`queue-panel-item queue-status-${item.status}`}>
             <strong>{item.label}</strong>
@@ -1842,8 +1869,10 @@ export default function FileBrowser({ token, user, onLogout }) {
         </nav>
          <div className="navigation"><button className="nav-button" aria-label="Go up" disabled={!currentPath && !searching} onClick={goUp}>↑</button><div className="crumbs"><button onClick={() => loadFiles('')}>/</button>{crumbs.map((part, index) => <React.Fragment key={`${part}-${index}`}><span className="crumb-separator">›</span><button onClick={() => loadFiles(crumbs.slice(0, index + 1).join('/'))}>{part}</button></React.Fragment>)}</div><div className="search-control"><input className="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') searchFiles(); if (event.key === 'Escape') clearSearch(); }} placeholder="Search files" aria-label="Search files" />{(search || searching) && <button className="clear-search" onClick={clearSearch} aria-label="Clear search">×</button>}</div></div>
           <main className="workspace"><aside className="sidebar"><span className="sidebar-label">Locations</span>{locationsLoading && locations.length === 0 ? <span className="tree-loading">Loading Locations...</span> : locations.map((location) => <section className="location-section" key={location.id}><div className={`tree-node ${location.id === locationId ? 'active' : ''}`} onDragOver={(event) => { if (isExternalFileDrag(event)) return; if (isValidMoveTarget(dragItems, '', location.id)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(`${location.id}:`); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event) => { if (isExternalFileDrag(event)) return; event.preventDefault(); endDrag(); moveItems(dragItems, '', location.id); }}><button className="tree-toggle" aria-label={`${expandedLocations[location.id] ? 'Collapse' : 'Expand'} ${location.displayName}`} onClick={() => toggleLocation(location.id)}>{expandedLocations[location.id] ? '−' : '+'}</button><button className={`tree-folder ${dropTarget === `${location.id}:` ? 'drop-target' : ''}`} onClick={() => selectLocation(location.id)}><span className="folder-mini" />{location.displayName}</button><span className={`location-status-dot ${location.status === 'online' ? 'online' : ''}`} title={location.status || 'unknown'} aria-label={location.status || 'unknown'} /></div>{expandedLocations[location.id] && renderLocationTree(location.id)}</section>)}</aside>
-             <section className="content" onDragOver={handleExternalDragOver} onDrop={handleExternalDrop}><div className="content-heading"><div><span className="eyebrow">CURRENT DIRECTORY</span><h1>{displayPath}</h1></div>{selectedItems.length > 0 && <span className="selection-count">{selectedItems.length} selected</span>}</div>{error && <div className="notice error-notice">{error}</div>}{transferStatus && <div className="notice transfer-notice"><span className={downloading || moving ? 'activity-dot' : ''} />{transferStatus}</div>}
-                 <div className="file-area" onClick={(event) => { if (event.target === event.currentTarget) setSelected([]); }}>{loading ? <div className="empty"><span className="loading-orbit" /><strong>Loading files...</strong></div> : files.length === 0 ? <div className="empty"><strong>{searching ? 'No matching files' : 'This folder is empty'}</strong><span>{searching ? 'Try a different search term.' : 'Upload files or create a folder to get started.'}</span></div> : <VirtualFileList items={sortedFiles} mode={viewMode} renderItem={renderFileItem} onChoose={choose} onOpen={file => file.isDirectory ? openFolder(file) : download([file])} onClear={() => setSelected([])} sortKey={sortKey} sortDirection={sortDirection} onSortChange={toggleSort} />}</div>
+             <section className="content" onDragOver={handleExternalDragOver} onDrop={handleExternalDrop}><div className="content-heading"><div><span className="eyebrow">CURRENT DIRECTORY</span><h1>{displayPath}</h1></div>{page && <button className="nav-button" onClick={() => loadMore()}>Load more ({files.length}/{page.total})</button>}{selectedItems.length > 0 && <span className="selection-count">{selectedItems.length} selected</span>}</div>{error && <div className="notice error-notice">{error}</div>}{transferStatus && <div className="notice transfer-notice"><span className={downloading || moving ? 'activity-dot' : ''} />{transferStatus}</div>}
+                 <div className="file-area" onScroll={({ currentTarget: area }) => {
+                     if (area.scrollHeight - area.scrollTop - area.clientHeight < 240) void loadMore();
+                 }} onClick={(event) => { if (event.target === event.currentTarget) setSelected([]); }}>{loading ? <div className="empty"><span className="loading-orbit" /><strong>Loading files...</strong></div> : files.length === 0 ? <div className="empty"><strong>{searching ? 'No matching files' : 'This folder is empty'}</strong><span>{searching ? 'Try a different search term.' : 'Upload files or create a folder to get started.'}</span></div> : <VirtualFileList items={sortedFiles} mode={viewMode} renderItem={renderFileItem} onChoose={choose} onOpen={file => file.isDirectory ? openFolder(file) : download([file])} onClear={() => setSelected([])} sortKey={sortKey} sortDirection={sortDirection} onSortChange={toggleSort} />}</div>
             </section></main>
         <footer className="statusbar"><span>{files.length} item{files.length === 1 ? '' : 's'}</span><span>{searching ? 'Search results' : currentPath ? `/${currentPath}` : '/'}</span></footer>
            {context && <div className="context-menu" style={{ left: context.x, top: context.y }} onClick={(event) => event.stopPropagation()}><button disabled={downloading || !hasCapability('read')} onClick={() => action(startDownload)}>Download</button><button disabled={moving || !hasCapability('move')} onClick={() => action(() => setModal('move'))}>Move</button><button disabled={selectedItems.length !== 1 || !hasCapability('rename')} onClick={() => action(() => setModal('rename'))}>Rename</button><button disabled={selectedItems.length !== 1 || selectedItems[0].isDirectory || !hasCapability('share')} onClick={() => action(() => { setCreatedShareLinks(null); setModal('share'); })}>Share</button>{aiAvailable && <><button disabled={selectedItems.length !== 1 || selectedItems[0].isDirectory || !hasCapability('read')} onClick={() => action(analyzeSelectedFile)}>AI analyze</button><hr /></>}<button disabled={!hasCapability('delete')} onClick={() => action(remove)}>Delete</button></div>}
@@ -1896,7 +1925,7 @@ export default function FileBrowser({ token, user, onLogout }) {
 };
 
 
-const FolderTree = ({ node, currentPath, dragItems, dropTarget, onChooseDestination, onToggle, onNavigate, onDragOver, onDragLeave, onDrop }) => <div className="folder-tree"><div className={`tree-node ${currentPath === node.path ? 'active' : ''} ${dropTarget === node.path ? 'drop-target' : ''}`} onDragOver={(event) => onDragOver(event, node)} onDragLeave={onDragLeave} onDrop={(event) => onDrop(event, node)}><button className="tree-toggle" aria-label={`${node.expanded ? 'Collapse' : 'Expand'} ${node.name}`} onClick={() => onToggle(node)}>{node.expanded ? '−' : '+'}</button><button className="tree-folder" onClick={() => onChooseDestination ? onChooseDestination(node) : onNavigate(node.path)}><span className="folder-mini" />{node.name}</button>{dragItems.length > 0 && dropTarget === node.path && <span className="drop-label">Move here</span>}</div>{node.expanded && <div className="tree-children">{node.loaded ? node.children.map((child) => <FolderTree key={child.path} node={child} currentPath={currentPath} dragItems={dragItems} dropTarget={dropTarget} onChooseDestination={onChooseDestination} onToggle={onToggle} onNavigate={onNavigate} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop} />) : <span className="tree-loading">Loading folders...</span>}</div>}</div>;
+const FolderTree = ({ node, currentPath, dragItems, dropTarget, onChooseDestination, onMore, onToggle, onNavigate, onDragOver, onDragLeave, onDrop }) => <div className="folder-tree"><div className={`tree-node ${currentPath === node.path ? 'active' : ''} ${dropTarget === node.path ? 'drop-target' : ''}`} onDragOver={(event) => onDragOver(event, node)} onDragLeave={onDragLeave} onDrop={(event) => onDrop(event, node)}><button className="tree-toggle" aria-label={`${node.expanded ? 'Collapse' : 'Expand'} ${node.name}`} onClick={() => onToggle(node)}>{node.expanded ? '−' : '+'}</button><button className="tree-folder" onClick={() => onChooseDestination ? onChooseDestination(node) : onNavigate(node.path)}><span className="folder-mini" />{node.name}</button>{dragItems.length > 0 && dropTarget === node.path && <span className="drop-label">Move here</span>}</div>{node.expanded && <div className="tree-children">{node.loaded ? node.children.map((child) => <FolderTree key={child.path} node={child} currentPath={currentPath} dragItems={dragItems} dropTarget={dropTarget} onChooseDestination={onChooseDestination} onMore={onMore} onToggle={onToggle} onNavigate={onNavigate} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop} />) : <span className="tree-loading">Loading folders...</span>}{node.nextOffset > 0 && <button className="tree-folder" onClick={() => onMore(node)}>Load more folders</button>}</div>}</div>;
 
 const Dialog = ({ title, className = '', onClose, children }) => <div className="modal-cover" onMouseDown={onClose}><div className={`modal ${className}`.trim()} onMouseDown={(event) => event.stopPropagation()}><h2>{title}</h2>{children}</div></div>;
 const DialogActions = ({ onClose, label }) => <div className="modal-actions"><button type="button" onClick={onClose}>Cancel</button><button className="confirm" type="submit">{label}</button></div>;

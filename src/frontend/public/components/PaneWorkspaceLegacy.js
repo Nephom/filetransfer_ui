@@ -1,4 +1,5 @@
 import React from 'react';
+import { readDirectory, appendPage } from './directory-pages.js';
 import { createPortal } from 'react-dom';
 import PaneFileWindow from './PaneFileWindow.js';
 import PaneTerminalWindow from './PaneTerminalWindow.js';
@@ -332,25 +333,55 @@ export default function PaneWorkspace({ token, user, onLogout, onStyleChange, on
         if (terminalWindowsRef.current.some((pane) => pane.id === id)) patchTerminalWindow(id, { position });
         else patchWindow(id, { position });
     };
-    const selectedItems = (pane) => pane.files.filter((file) => pane.selected.includes(paneItemKey(file)));
-
-    const loadFiles = async (id, path = '', query = '', sortOverride = null) => {
-        const pane = windowsRef.current.find((item) => item.id === id); const location = locationFor(pane?.locationId);
-        if (!pane || !location) return;
-        const sortKey = sortOverride?.sortKey || pane.sortKey || 'name';
-        const sortDirection = sortOverride?.sortDirection === 'desc' ? 'desc' : 'asc';
-        patchWindow(id, { loading: true, error: '' });
-        try {
-            // The search endpoint returns index order, so search results are sorted
-            // client-side; directory listings are sorted by the server instead.
-            const url = query ? `/api/files/search?query=${encodeURIComponent(query)}` : `/api/files?path=${encodeURIComponent(path)}&sort=${encodeURIComponent(sortKey)}&order=${sortDirection}`;
-            const response = await fetch(url, { headers: paneHeaders(token, location) });
-            const data = await response.json().catch(() => ({}));
-            if (!response.ok || data.indexing) throw new Error(data.message || 'Unable to load this folder.');
-            const files = (data.files || []).filter((file) => file?.name);
-            patchWindow(id, { files: query ? sortFiles(files, sortKey, sortDirection) : files, path: data.currentPath || path, query, loading: false, selected: [] });
-        } catch (error) { patchWindow(id, { loading: false, error: error.message }); }
+    const selectedItems = (pane) => {
+        const selected = new Set(pane.selected);
+        return pane.files.filter(file => selected.has(paneItemKey(file)));
     };
+
+    const listingRequests = React.useRef(new Map());
+    const locationsRef = React.useRef(locations);
+    locationsRef.current = locations;
+    React.useEffect(() => () => {
+        for (const request of listingRequests.current.values()) request.abort();
+        listingRequests.current.clear();
+    }, []);
+    const loadFiles = async (id, path = '', query = '', sortOverride = null, append = false, all = false) => {
+        const pane = windowsRef.current.find(item => item.id === id);
+        const location = locationFor(pane?.locationId);
+        if (!location || !pane) return;
+        const pending = listingRequests.current.get(id);
+        if (append && (!pane.nextOffset || (pending && !all))) return;
+        pending?.abort();
+        const request = new AbortController();
+        listingRequests.current.set(id, request);
+        const current = () => !request.signal.aborted && locationsRef.current.some(item =>
+            item.id === location.id && item.revision === location.revision);
+        const sort = sortOverride?.sortKey || pane.sortKey || 'name';
+        const order = sortOverride?.sortDirection || pane.sortDirection || 'asc';
+        const headers = paneHeaders(token, location);
+        patchWindow(id, { loading: !append, error: '' });
+        try {
+            if (query) {
+                const response = await fetch(`/api/files/search?query=${encodeURIComponent(query)}`, { headers, signal: request.signal });
+                const data = await response.json();
+                if (!response.ok || data.indexing) throw new Error(data.message || 'Unable to search this folder.');
+                if (current()) patchWindow(id, { files: sortFiles((data.files || []).filter(file => file?.name), sort, order),
+                    path, query, loading: false, selected: [], nextOffset: 0 });
+                return;
+            }
+            const data = await readDirectory({ path, sort, order, headers, signal: request.signal,
+                offset: append ? pane.nextOffset : 0, all });
+            if (!current()) return;
+            const files = append ? appendPage(pane.files, data.files) : data.files;
+            patchWindow(id, { files, path: data.path, nextOffset: data.nextOffset, total: data.total, loading: false,
+                ...(append ? {} : { selected: [], query }), ...(all ? { selected: files.map(paneItemKey) } : {}) });
+        } catch (error) {
+            if (current()) patchWindow(id, { loading: false, error: error.message });
+        } finally {
+            if (listingRequests.current.get(id) === request) listingRequests.current.delete(id);
+        }
+    };
+    const loadMore = (pane, all = false) => loadFiles(pane.id, pane.path, '', null, true, all);
     const changeSort = (id, key, direction) => {
         patchWindow(id, { sortKey: key, sortDirection: direction });
         const pane = windowsRef.current.find((item) => item.id === id);
@@ -375,6 +406,7 @@ export default function PaneWorkspace({ token, user, onLogout, onStyleChange, on
     const closeWindow = (id) => {
         const pane = windows.find((item) => item.id === id);
         if (!pane) return;
+        listingRequests.current.get(id)?.abort();
         localStorage.setItem(paneViewModeKey, pane.mode);
         setWindows((current) => current.filter((item) => item.id !== id));
         setActiveId((current) => current === id ? null : current);
@@ -596,7 +628,7 @@ export default function PaneWorkspace({ token, user, onLogout, onStyleChange, on
         try {
             if (action === 'refresh') return loadFiles(id, pane.path, pane.query);
             if (action === 'upload') return fileInput.current?.click();
-            if (action === 'select-all') return patchWindow(id, { selected: pane.files.map(paneItemKey) });
+            if (action === 'select-all') return pane.nextOffset ? loadMore(pane, true) : patchWindow(id, { selected: pane.files.map(paneItemKey) });
             if (action === 'new-folder') { const name = window.prompt('Folder name'); if (!name?.trim()) return; const response = await fetch('/api/folders', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ folderName: name.trim(), currentPath: pane.path }) }); if (!response.ok) throw new Error('Could not create folder.'); }
             if (action === 'rename') { if (items.length !== 1) return announce('Select one item to rename.'); const name = window.prompt('New name', items[0].name); if (!name?.trim()) return; const oldPath = normalisePanePath(items[0].path || `${pane.path}/${items[0].name}`); const response = await fetch('/api/files/rename', { method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ oldPath, oldName: items[0].name, newName: name.trim(), currentPath: oldPath.split('/').slice(0, -1).join('/') }) }); if (!response.ok) throw new Error('Rename failed.'); }
             if (action === 'delete') { if (!items.length || !window.confirm(`Delete ${items.length} selected item${items.length === 1 ? '' : 's'}?`)) return; const groups = new Map(); items.forEach((item) => { const path = normalisePanePath(item.path || `${pane.path}/${item.name}`); const parent = path.split('/').slice(0, -1).join('/'); if (!groups.has(parent)) groups.set(parent, []); groups.get(parent).push({ name: path.split('/').pop(), path, isDirectory: item.isDirectory }); }); for (const [currentPath, group] of groups) { const response = await fetch('/api/files/delete', { method: 'DELETE', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPath, items: group }) }); if (!response.ok) throw new Error('Delete failed.'); } }
@@ -977,7 +1009,7 @@ export default function PaneWorkspace({ token, user, onLogout, onStyleChange, on
             </section>}
             <section className="pane-center">
                 <div className="pane-window-layer">
-                    {windows.map((pane) => <PaneFileWindow key={pane.id} window={pane} location={locationFor(pane.locationId)} active={activeId === pane.id && !pane.minimized} selectedItems={selectedItems(pane)} onFocus={focusWindow} onClose={closeWindow} onMinimize={minimizeWindow} onToggleMaximize={toggleMaximizeWindow} onAction={runAction} onModeChange={(id, mode) => patchWindow(id, { mode })} onSortChange={changeSort} onQueryChange={(id, query) => patchWindow(id, { query })} onLoadFiles={loadFiles} onChoose={choose} onDrop={handleDrop} onMove={moveWindow} onContextMenu={showWindowContextMenu} />)}
+                    {windows.map((pane) => <PaneFileWindow key={pane.id} window={pane} location={locationFor(pane.locationId)} active={activeId === pane.id && !pane.minimized} selectedItems={selectedItems(pane)} onFocus={focusWindow} onClose={closeWindow} onMinimize={minimizeWindow} onToggleMaximize={toggleMaximizeWindow} onAction={runAction} onModeChange={(id, mode) => patchWindow(id, { mode })} onSortChange={changeSort} onQueryChange={(id, query) => patchWindow(id, { query })} onLoadFiles={loadFiles} onMore={loadMore} onChoose={choose} onDrop={handleDrop} onMove={moveWindow} onContextMenu={showWindowContextMenu} />)}
                     {terminalWindows.map((pane) => <PaneTerminalWindow key={pane.id} window={pane} token={token} active={activeId === pane.id && !pane.minimized} onFocus={focusWindow} onClose={closeTerminalWindow} onMinimize={minimizeWindow} onToggleMaximize={toggleMaximizeWindow} onMove={moveWindow} onTitlePointerDown={onTitlePointerDown(pane.id)} onTitlePointerMove={onTitlePointerMove(pane.id)} onTitlePointerUp={onTitlePointerUp(pane.id)} />)}
                 </div>
                 {(windows.some((pane) => pane.minimized) || terminalWindows.some((pane) => pane.minimized)) && <div className="pane-minimized-dock" aria-label="Minimized windows">

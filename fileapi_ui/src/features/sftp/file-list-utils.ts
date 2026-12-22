@@ -9,6 +9,7 @@ export type FolderNode = {
   expanded: boolean;
   loaded: boolean;
   children: FolderNode[];
+  nextOffset?: number;
 };
 export type LocalDirectory = {
   path: string;

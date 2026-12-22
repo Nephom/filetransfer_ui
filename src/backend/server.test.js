@@ -1078,6 +1078,25 @@ test('P36 actual server HTTP fixtures', { timeout: 60000 }, async t => {
     status(await send('/api/files/download/data.txt', { username: 'fixture-user' }), 403);
   });
 
+  await t.test('directory pages share global order and folder trees count directories only', async () => {
+    const { root } = await fixture();
+    for (const name of ['item10', 'item2', 'item5']) await fs.mkdir(path.join(root, name));
+    await fs.writeFile(path.join(root, 'item3'), 'three');
+    const list = async (offset, extra = '') => {
+      const result = await send(`/api/files?offset=${offset}&limit=2&sort=name&order=desc${extra}`);
+      status(result, 200);
+      return result.body;
+    };
+    const first = await list(0);
+    const last = await list(2);
+    assert.deepEqual(first.pagination, { total: 4, limit: 2, offset: 0, hasMore: true });
+    assert.equal(last.pagination.hasMore, false);
+    assert.deepEqual([...first.files, ...last.files].map(file => file.path), ['item10', 'item5', 'item3', 'item2']);
+    const folders = await list(2, '&directoriesOnly=true');
+    assert.equal(folders.pagination.total, 3);
+    assert.deepEqual(folders.files.map(file => file.path), ['item2']);
+  });
+
   await t.test('E04 concurrent listing initializes once and keeps cache refresh scoped per Location', async () => {
     const f = await fixture();
     await fs.writeFile(path.join(f.root, 'a.txt'), 'a');

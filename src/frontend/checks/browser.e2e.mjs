@@ -19,6 +19,7 @@ const capabilities = ['list', 'read', 'upload', 'mkdir', 'move', 'rename', 'shar
 const locations = ['A', 'B'].map(id => ({ id, revision: `${id}-root-1`, displayName: `Location ${id}`, capabilities, status: 'online' }));
 let availableLocations = locations;
 let aiAvailable = false;
+let pagedDirectory = false;
 const malicious = `x'\"/><img src=x onerror="window.__xss=1">/account`;
 const fixtureUser = { username: malicious, email: malicious, role: 'user', active: true, roleId: 'role-fixture', permissions: [] };
 const shareCases = [
@@ -89,6 +90,13 @@ const server = http.createServer(async (req, res) => {
         }
         if (url.pathname === '/api/locations') return json({ locations: availableLocations });
         if (url.pathname === '/api/ai/availability') return json({ success: true, available: aiAvailable });
+        if (pagedDirectory && url.pathname === '/api/files') {
+            const offset = Number(url.searchParams.get('offset'));
+            const limit = Number(url.searchParams.get('limit'));
+            const items = url.searchParams.get('directoriesOnly') === 'true' ? [] : records.slice(0, 1001);
+            return json({ currentPath: '', files: items.slice(offset, offset + limit),
+                pagination: { offset, limit, total: items.length, hasMore: offset + limit < items.length } });
+        }
         if (url.pathname === '/api/files') return json({ currentPath: url.searchParams.get('path') || '', files: requestedLocation?.revision === 'A-root-2' ? [{ name: 'replacement-root.txt', path: 'replacement-root.txt', size: 4 }] : req.headers['x-location-id'] === 'B' ? [{ name: 'B-only.txt', path: 'B-only.txt', size: 8 }] : records });
         if (url.pathname === '/api/files/search') {
             if (delaySearch) await new Promise(resolve => setTimeout(resolve, 700));
@@ -334,6 +342,18 @@ try {
     for (const key of ['rowHeight', 'font', 'color', 'background']) assert.equal(report.metrics.production[key], report.metrics.baseline[key], `preserved ${key}`);
     assert.ok(requests.slice(browserStart).filter(request => request.path.startsWith('/api/')).every(request => !request.headers.authorization), 'cookie requests omit Bearer null');
     report.checks.push('production cold load, baseline comparison, cookie-only auth, unchanged table styling');
+
+    pagedDirectory = true;
+    await page.goto(origin);
+    await page.getByText('Load more (500/1001)', { exact: true }).waitFor();
+    await page.locator('.file-row').first().click();
+    await page.getByText('Load more (500/1001)', { exact: true }).click();
+    await page.getByText('Load more (1000/1001)', { exact: true }).waitFor();
+    assert.equal(await page.locator('.selection-count').textContent(), '1 selected');
+    await page.getByRole('button', { name: 'Select all', exact: true }).click();
+    await page.getByText('1001 selected', { exact: true }).waitFor();
+    pagedDirectory = false;
+    report.checks.push('paged directory preserves selection and Select all loads remaining pages');
 
     await page.goto(origin);
     await page.locator('.file-row').first().waitFor();

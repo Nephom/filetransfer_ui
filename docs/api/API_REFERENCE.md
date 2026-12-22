@@ -39,7 +39,7 @@ not claim revocation of every previously issued JWT; clients must sign in again.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| GET | `/api/files?path=&offset=&limit=&sort=&order=` | List one directory. Returns `{ success, files, currentPath, pagination? }`. A file has `name`, `path`, `isDirectory`, `size`, and `modified`. `sort` accepts `name`, `modified`, `size`, or `directory`; `order` accepts `asc` or `desc`. Directory-first is always applied before the selected field, names use case-insensitive natural ordering, and sorting occurs before pagination. The default is `sort=name&order=asc`. |
+| GET | `/api/files?path=&offset=&limit=&sort=&order=&directoriesFirst=&directoriesOnly=` | List one directory. Returns `{ success, files, currentPath, pagination? }`. A file has `name`, `path`, `isDirectory`, `size`, and `modified`. `sort` accepts `name`, `modified`, `size`, or `directory`; `order` accepts `asc` or `desc`. Use `directoriesFirst=true` to group folders first or `directoriesOnly=true` to list only folders. Filtering and sorting precede pagination. The response includes `pagination: { offset, limit, total, hasMore }` when offset or limit is supplied. Advance by the number of returned entries while `hasMore` is true. The default is `sort=name&order=asc`. |
 | POST or GET | `/api/files/search` | Search indexed files. POST body is `{ "query" }`; GET uses `?query=`. |
 | GET | `/api/files/content/*` | Read text file content. |
 | GET | `/api/files/cache-stats` | Retrieve cache statistics. |

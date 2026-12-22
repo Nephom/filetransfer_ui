@@ -580,6 +580,8 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const [files, setFiles] = useState<FileItem[]>([]);
+  const [remotePage, setRemotePage] = useState<{ offset: number; total: number } | null>(null);
+  const listingRequest = useRef(0);
   const [localFiles, setLocalFiles] = useState<FileItem[]>([]);
   const [localPath, setLocalPath] = useState("");
   const [localSelected, setLocalSelected] = useState<string[]>([]);
@@ -1396,39 +1398,82 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
       setUndoStack((current) => current.filter((entry) => entry.source === "ssh"));
       remoteGeneration.current++;
       treeGeneration.current++;
-      setFiles([]); setSelected([]); setSearch(""); setSearching(false); setPath("");
+      setRemotePage(null); setFiles([]); setSelected([]); setSearch(""); setSearching(false); setPath("");
       closeViewer(); setSharePasswordOpen(false); setShareUrl("");
       setFolderTree({ path: "", name: "/", expanded: true, loaded: false, children: [] });
     },
   });
 
-  const loadFiles = async (nextPath = path) => {
+  const directoryPage = async (directory: string, offset: number, folders = false) => {
+    const params = new URLSearchParams({
+      path: directory, offset: String(offset), limit: "500",
+      sort: folders ? "name" : remoteSortKey, order: folders ? "asc" : remoteSortDirection,
+      directoriesFirst: String(!folders && remoteDirectoriesFirst),
+      directoriesOnly: String(folders),
+    });
+    const response = await api(`/api/files?${params}`);
+    if (!response.ok) throw new Error(await readError(response));
+    const data = await response.json() as {
+      files: FileItem[]; currentPath?: string;
+      pagination?: { hasMore: boolean; offset: number; total: number };
+    };
+    const page = data.pagination;
+    if (!Array.isArray(data.files) || (page && (page.offset !== offset || (page.hasMore && !data.files.length)))) {
+      throw new UiMessageError("Invalid directory page. Refresh this folder.");
+    }
+    return { files: data.files, path: data.currentPath ?? directory, status: response.status,
+      next: page?.hasMore ? { offset: offset + data.files.length, total: page.total } : null };
+  };
+
+  const loadFiles = async (nextPath = path, append = false, all = false) => {
+    if (append && (!remotePage || (listingRequest.current && !all))) return;
     if (!isViewCurrent()) return;
     const generation = ++remoteGeneration.current;
     const isCurrent = () => remoteMounted.current && generation === remoteGeneration.current && currentRemote.current.identity === remoteIdentity;
     const operationId = crypto.randomUUID();
     const started = performance.now();
     writeOperationLog("api_browse", "started", "API Remote", nextPath, JSON.stringify({ operationId, path: nextPath, locationId: session.locationId }), "DEBUG");
+    listingRequest.current = generation;
+    if (!append) setRemotePage(null);
     try {
-      const response = await api(
-        `/api/files?path=${encodeURIComponent(nextPath)}&sort=${remoteSortKey}&order=${remoteSortDirection}&directoriesFirst=${remoteDirectoriesFirst}`,
-      );
-      if (!response.ok) throw new Error(await readError(response));
-      const data = await response.json();
-      const files = data.files || [];
-      if (!isCurrent()) return;
-      setFiles(files);
-      setPath(data.currentPath || "");
-      setSearching(false);
-      selectionAnchorRef.current = null;
-      setSelected([]);
-      writeOperationLog("api_browse", "completed", "API Remote", data.currentPath || nextPath, JSON.stringify({ operationId, path: data.currentPath || nextPath, fileCount: files.length, durationMs: Math.round(performance.now() - started), locationId: session.locationId, httpStatus: response.status }), "INFO");
+      const combined = new Map((append ? files : []).map(item => [item.path, item]));
+      let offset = append && remotePage ? remotePage.offset : 0;
+      let data;
+      do {
+        data = await directoryPage(nextPath, offset);
+        if (!isCurrent()) return;
+        for (const file of data.files) combined.set(file.path, file);
+        offset = data.next?.offset ?? 0;
+      } while (all && offset);
+      const entries = Array.from(combined.values());
+      setFiles(entries);
+      setRemotePage(data.next);
+      if (!append) {
+        setPath(data.path);
+        setSearching(false);
+        selectionAnchorRef.current = null;
+        setSelected([]);
+        if (fileAreaRef.current) fileAreaRef.current.scrollTop = 0;
+      } else if (all) {
+        setSelected(Array.from(combined.keys()));
+      }
+      writeOperationLog("api_browse", "completed", "API Remote", data.path, JSON.stringify({ operationId, path: data.path, fileCount: entries.length, durationMs: Math.round(performance.now() - started), locationId: session.locationId, httpStatus: data.status }), "INFO");
     } catch (error) {
       if (!isCurrent()) return;
       writeOperationLog("api_browse", "failed", "API Remote", nextPath, JSON.stringify({ operationId, path: nextPath, durationMs: Math.round(performance.now() - started), failureType: "browse", errorMessage: describeError(error), locationId: session.locationId }), "ERROR");
       throw error;
+    } finally {
+      if (listingRequest.current === generation) listingRequest.current = 0;
     }
   };
+
+  const remoteOrder = `${remoteSortKey}:${remoteSortDirection}:${remoteDirectoriesFirst}`;
+  const lastRemoteOrder = useRef(remoteOrder);
+  useEffect(() => {
+    if (lastRemoteOrder.current === remoteOrder) return;
+    lastRemoteOrder.current = remoteOrder;
+    if (!searching && session.token && session.locationId) void run(() => loadFiles(path));
+  }, [remoteOrder]);
 
   const refreshRemoteFiles = async () => {
     const refreshPath = path;
@@ -1562,19 +1607,15 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
   };
 
 
-  const loadTreeChildren = async (treePath: string, force = false) => {
+  const loadTreeChildren = async (treePath: string, force = false, offset = 0) => {
     if (!isRemoteCurrent()) return;
     const generation = treeGeneration.current;
     const request = (treeRequests.current.get(treePath) || 0) + 1;
     treeRequests.current.set(treePath, request);
     const isCurrent = () => remoteMounted.current && generation === treeGeneration.current && treeRequests.current.get(treePath) === request && currentRemote.current.identity === remoteIdentity;
     try {
-      const response = await api(
-        `/api/files?path=${encodeURIComponent(treePath)}&sort=name&order=asc`,
-      );
-      if (!response.ok) throw new Error(await readError(response));
-      const data = await response.json();
-      const childFiles: FileItem[] = data.files || [];
+      const data = await directoryPage(treePath, offset, true);
+      const childFiles = data.files;
       if (!isCurrent()) return;
       const children = childFiles
         .filter((file: FileItem) => file.isDirectory)
@@ -1591,9 +1632,10 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
       setFolderTree((tree) =>
         updateTreeNode(tree, treePath, (node) => ({
           ...node,
-          expanded: true,
+          expanded: offset ? node.expanded : true,
           loaded: true,
-          children,
+          nextOffset: data.next?.offset,
+          children: offset ? node.children.concat(children) : children,
         })),
       );
     } catch (error) {
@@ -1758,7 +1800,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
 
   const selectLocation = (locationId: string) => {
     remoteGeneration.current++; treeGeneration.current++;
-    setFiles([]); closeViewer(); setSharePasswordOpen(false); setShareUrl("");
+    setRemotePage(null); setFiles([]); closeViewer(); setSharePasswordOpen(false); setShareUrl("");
     writeOperationLog("location", "selected", session.locationId || "none", locationId || "none", "Location selected.", "INFO");
     setPath("");
     setSelected([]);
@@ -2277,14 +2319,15 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
   // only when the files/sort key/direction/directories-first setting
   // actually changed.
   const sortedFiles = useMemo(
-    () => sortFileItems(files, remoteSortKey, remoteSortDirection, remoteDirectoriesFirst),
-    [files, remoteSortKey, remoteSortDirection, remoteDirectoriesFirst],
+    () => searching ? sortFileItems(files, remoteSortKey, remoteSortDirection, remoteDirectoriesFirst) : files,
+    [files, searching, remoteSortKey, remoteSortDirection, remoteDirectoriesFirst],
   );
   const sortedLocalFiles = useMemo(
     () => sortFileItems(localFiles, localSortKey, localSortDirection, localDirectoriesFirst),
     [localFiles, localSortKey, localSortDirection, localDirectoriesFirst],
   );
-  const selectedItems = files.filter((file) => selected.includes(file.path));
+  const selectedPaths = useMemo(() => new Set(selected), [selected]);
+  const selectedItems = useMemo(() => files.filter(file => selectedPaths.has(file.path)), [files, selectedPaths]);
   const localSelectedItems = localFiles.filter((file) => localSelected.includes(file.path));
   const activeTransferQueue = selectActiveQueueItems(transferQueue);
   const transferHistory = selectQueueHistory(transferQueue);
@@ -2519,6 +2562,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
         setFiles(
           (data.files || []).filter((file: FileItem) => file.name && file.path),
         );
+        setRemotePage(null);
         setSearching(true);
         setSelected([]);
       } catch (error) {
@@ -2751,8 +2795,8 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
     });
 
   const beginDrag = (event: React.DragEvent, file: FileItem) => {
-    const items = selected.includes(file.path) ? selectedItems : [file];
-    if (!selected.includes(file.path)) setSelected([file.path]);
+    const items = selectedPaths.has(file.path) ? selectedItems : [file];
+    if (!selectedPaths.has(file.path)) setSelected([file.path]);
     dragItemsRef.current = items;
     dragSourceRef.current = "remote";
     dragEntryRef.current = "";
@@ -3558,7 +3602,13 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
       {node.expanded && (
         <div className="tree-children">
           {node.loaded ? (
-            node.children.map(renderTreeNode)
+            <>
+              {node.children.map(renderTreeNode)}
+              {node.nextOffset && <button type="button" className="tree-folder"
+                onClick={() => void run(() => loadTreeChildren(node.path, false, node.nextOffset))}>
+                {t("Load more folders")}
+              </button>}
+            </>
           ) : (
             <span className="tree-loading">{t("Loading folders...")}</span>
           )}
@@ -4190,7 +4240,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
               ? []
               : sortedLocalFiles.map((file) => file.path),
           )
-        : setSelected(
+        : remotePage ? void run(() => loadFiles(path, true, true)) : setSelected(
             selected.length === files.length
               ? []
               : sortedFiles.map((file) => file.path),
@@ -4330,6 +4380,9 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
             </div>
           </div>
           <div className="remote-status-row" aria-label={t("Remote status")}>
+            {remotePage && <button type="button" disabled={busy} onClick={() => void run(() => loadFiles(path, true))}>
+              {t("Load more")} ({files.length}/{remotePage.total})
+            </button>}
             <span className="selection-count" aria-live="polite">
               {selectedItems.length > 0 ? t("{{count}} selected", { count: selectedItems.length }) : ""}
             </span>
@@ -4366,6 +4419,11 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
             <div
               id="files"
               ref={fileAreaRef}
+              onScroll={({ currentTarget: area }) => {
+                if (remotePage && !busy && !listingRequest.current && area.scrollHeight - area.scrollTop - area.clientHeight < 240) {
+                  void run(() => loadFiles(path, true));
+                }
+              }}
               className={`file-area ${dragSource === "local" && canDragLocalToRemote && paneDragHover === "remote" ? "drop-target" : ""}`}
               onDragEnter={enterPaneDragHover("remote")}
               onDragOver={(event) => {
@@ -4431,7 +4489,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
                   <article
                     key={file.path}
                     data-path={file.path}
-                    className={`file-tile ${selected.includes(file.path) ? "selected" : ""} ${dropTarget === file.path ? "drop-target" : ""}`}
+                    className={`file-tile ${selectedPaths.has(file.path) ? "selected" : ""} ${dropTarget === file.path ? "drop-target" : ""}`}
                     draggable
                      onDragStart={(event) => beginRemoteDrag(event, file)}
                     onDragEnd={finishDragAfterDrop}
@@ -4463,7 +4521,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
                     onContextMenu={(event) => {
                       const point = contextMenuPoint(event);
                       if (!point) return;
-                      if (!selected.includes(file.path))
+                      if (!selectedPaths.has(file.path))
                         setSelected([file.path]);
                       setContextMenuStyle({ visibility: "hidden" });
                       setContextMenu(point);
@@ -4573,7 +4631,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
                       key={file.path}
                       data-path={file.path}
                       draggable
-                      className={`file-row ${selected.includes(file.path) ? "selected" : ""} ${dropTarget === file.path ? "drop-target" : ""}`}
+                      className={`file-row ${selectedPaths.has(file.path) ? "selected" : ""} ${dropTarget === file.path ? "drop-target" : ""}`}
                            onDragStart={(event) => beginRemoteDrag(event, file)}
                       onDragEnd={finishDragAfterDrop}
                       onDragOver={(event) => {
@@ -4604,7 +4662,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
                       onContextMenu={(event) => {
                         const point = contextMenuPoint(event);
                         if (!point) return;
-                        if (!selected.includes(file.path))
+                        if (!selectedPaths.has(file.path))
                           setSelected([file.path]);
                         setContextMenuStyle({ visibility: "hidden" });
                         setContextMenu(point);
@@ -4614,7 +4672,7 @@ export function DesktopApp({ session, setSession, password, setPassword, busy, s
                         <input
                           aria-label={`Select ${file.name}`}
                           type="checkbox"
-                          checked={selected.includes(file.path)}
+                          checked={selectedPaths.has(file.path)}
                           onChange={(event) =>
                             toggle(file, event.target.checked)
                           }

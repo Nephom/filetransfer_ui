@@ -476,11 +476,43 @@ test("Functions Location keeps API Locations and SFTP Entries in separate choice
   assert.deepEqual(pane.props.sftpChoices.map((choice) => choice.id), ["ssh-A"], "SFTP entries appear in their own Location group");
 });
 
+test("remote pages load on demand and preserve selection across pages", async () => {
+  const offsets = [];
+  const app = desktop((command, args) => {
+    if (command !== "api_request" || !args.url.includes("/api/files?")) return;
+    const query = new URL(args.url).searchParams;
+    if (query.get("directoriesOnly") === "true") return nativeJson({ files: [] });
+    const offset = Number(query.get("offset"));
+    offsets.push(offset);
+    const name = offset === 0 ? "first.txt" : "next.txt";
+    return nativeJson({ files: [{ name, path: name, isDirectory: false, size: 1, modified: 0 }],
+      pagination: { offset, total: 2, hasMore: offset === 0 } });
+  });
+  selectRemoteLocation(app, "A");
+  await tick();
+  const row = name => nodes(app.render(), node => node.props?.["data-path"] === name)[0];
+  const more = () => nodes(app.render(), node => node.type === "button" && text(node).startsWith("Load more ("))[0];
+  assert.deepEqual(offsets, [0]);
+  row("first.txt").props.onClick({});
+  more().props.onClick();
+  await tick();
+  assert.deepEqual(offsets, [0, 1]);
+  assert.match(row("first.txt").props.className, /selected/);
+  row("next.txt").props.onClick({ shiftKey: true });
+  assert.match(row("next.txt").props.className, /selected/);
+  assert.match(row("first.txt").props.className, /selected/);
+  assert.equal(more(), undefined);
+  for (const call of app.calls.filter(item => item.args?.url?.includes("/api/files?"))) {
+    assert.equal(new URL(call.args.url).searchParams.get("limit"), "500");
+    assert.equal(call.args.sessionId, "opaque-A");
+  }
+});
+
 test("late folder-tree replies cannot cross a Location switch", async () => {
   const tree = deferred();
-  const app = desktop((_command, args) => args.url?.endsWith("&sort=name&order=asc") ? tree.promise : undefined);
+  const app = desktop((_command, args) => args.url?.includes("directoriesOnly=true") ? tree.promise : undefined);
   selectRemoteLocation(app, "A"); await tick();
-  assert.ok(app.calls.some((call) => call.args?.url?.endsWith("&sort=name&order=asc")), "folder-tree request started");
+  assert.ok(app.calls.some((call) => call.args?.url?.includes("directoriesOnly=true")), "folder-tree request started");
   selectRemoteLocation(app, "B");
   tree.resolve(nativeJson({ files: [{ name: "stale-tree", path: "stale-tree", isDirectory: true, size: 0 }] })); await tick();
   assert.doesNotMatch(text(app.render()), /stale-tree/);

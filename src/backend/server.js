@@ -1203,6 +1203,39 @@ app.get('/api/files/download/{*requestPath}', authenticate, async (req, res) => 
   }
 });
 
+// MemoryCache replaces the array on refresh. Weak keys let invalidated
+// snapshots and their sorted views be collected together.
+const listingViews = new WeakMap();
+function directoryView(entries, root, sort, foldersOnly, paged) {
+  const key = JSON.stringify([root, sort, foldersOnly]);
+  let views = listingViews.get(entries);
+  if (views?.has(key)) return views.get(key);
+  const files = [];
+  for (const file of entries) {
+    const isDirectory = file.isDirectory === 'true' || file.isDirectory === true;
+    if (foldersOnly && !isDirectory) continue;
+    files.push({
+      ...file,
+      name: path.basename(file.path),
+      path: path.relative(root, file.path),
+      isDirectory,
+      size: Number(file.size) || 0,
+      modified: modifiedTimestamp(file.modified)
+    });
+  }
+  const ordered = sortFiles(files, sort.sort, sort.order, sort.directoriesFirst);
+  if (paged && entries.length > 500) {
+    if (!views) {
+      views = new Map();
+      listingViews.set(entries, views);
+    }
+    // Bound the number of projections per directory even with many clients.
+    if (views.size >= 2) views.delete(views.keys().next().value);
+    views.set(key, ordered);
+  }
+  return ordered;
+}
+
 // Handle root files API call
 app.get('/api/files', authenticate, async (req, res) => {
   if (!isCacheReady) {
@@ -1229,41 +1262,23 @@ app.get('/api/files', authenticate, async (req, res) => {
     if (previousPath && previousPath !== targetPath) {
       await locationFileSystem.cache.leaveDirectory(previousPath);
     }
-    await locationFileSystem.cache.enterDirectory(targetPath);
-    userActiveDirectories.set(activeDirectoryKey, targetPath);
-    const cacheOperationTime = Date.now() - cacheOperationStart;
-
-    systemLogger.logSystem('INFO', `📊 Cache operation took ${cacheOperationTime}ms for ${isRootDir ? 'ROOT' : 'subdirectory'}`);
-    // ------------------------------------
-
     let timeout;
     const timeoutPromise = new Promise((_, reject) => {
       timeout = setTimeout(() => reject(new Error('Request timeout')), 30000);
       timeout.unref?.();
     });
 
-    // Fetch the complete directory before sorting so pagination cannot cut the
-    // result set in the wrong order. The cache already stores full directories;
-    // slicing is performed below after the shared comparator runs.
-    const listOptions = {};
+    // EnhancedMemoryFileSystem.list checks the path and enters the directory
+    // through getFilesInDirectory. A second enter would recheck every child.
     const rawFiles = await Promise.race([
-      locationFileSystem.list(targetPath, listOptions),
+      locationFileSystem.list(targetPath),
       timeoutPromise
     ]).finally(() => clearTimeout(timeout));
+    userActiveDirectories.set(activeDirectoryKey, targetPath);
+    const cacheOperationTime = Date.now() - cacheOperationStart;
 
     const rawList = rawFiles && rawFiles.files !== undefined ? rawFiles.files : rawFiles;
-    const transformedAllFiles = rawList.map(file => {
-      const relativePath = path.relative(storageRoot, file.path);
-      return {
-        ...file,
-        name: path.basename(file.path),
-        path: relativePath,
-        isDirectory: file.isDirectory === 'true' || file.isDirectory === true,
-        size: Number(file.size) || 0,
-        modified: modifiedTimestamp(file.modified)
-      };
-    });
-    const sortedFiles = sortFiles(transformedAllFiles, normalizedSort.sort, normalizedSort.order, normalizedSort.directoriesFirst);
+    const sortedFiles = directoryView(rawList, storageRoot, normalizedSort, req.query.directoriesOnly === 'true', hasPagination);
     let transformedFiles = sortedFiles;
     let paginationInfo;
     if (hasPagination) {
