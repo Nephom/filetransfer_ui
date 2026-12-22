@@ -1,6 +1,6 @@
 {
   "name": "filetransfer-ui",
-  "version": "4.0.5a",
+  "version": "4.0.6",
   "description": "Web-based file transfer interface with futuristic design",
   "main": "src/backend/server.js",
   "scripts": {

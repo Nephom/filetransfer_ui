@@ -30,6 +30,8 @@ export default class Cursor {
 
         this._position = { x: 0, y: 0 };
         this._hotSpot = { x: 0, y: 0 };
+        this._hasServerCursor = false;
+        this._ctx = this._canvas.getContext('2d');
 
         this._eventHandlers = {
             'mouseover': this._handleMouseOver.bind(this),
@@ -37,6 +39,11 @@ export default class Cursor {
             'mousemove': this._handleMouseMove.bind(this),
             'mouseup': this._handleMouseUp.bind(this),
         };
+        
+        // If using fallback mode, draw a default arrow cursor immediately
+        if (this._useFallback) {
+            this._drawDefaultCursor();
+        }
     }
 
     attach(target) {
@@ -92,6 +99,7 @@ export default class Cursor {
         this._position.y = this._position.y + this._hotSpot.y - hoty;
         this._hotSpot.x = hotx;
         this._hotSpot.y = hoty;
+        this._hasServerCursor = true;
 
         let ctx = this._canvas.getContext('2d');
 
@@ -118,6 +126,47 @@ export default class Cursor {
         this._position.y = this._position.y + this._hotSpot.y;
         this._hotSpot.x = 0;
         this._hotSpot.y = 0;
+        this._hasServerCursor = false;
+        
+        // If we're in fallback mode and no server cursor, draw a default arrow
+        if (this._useFallback && !this._hasServerCursor) {
+            this._drawDefaultCursor();
+        }
+    }
+    
+    _drawDefaultCursor() {
+        if (!this._useFallback || !this._ctx) {
+            return;
+        }
+        
+        const size = 24; // Standard cursor size
+        this._canvas.width = size;
+        this._canvas.height = size;
+        
+        // Draw a simple arrow cursor
+        this._ctx.clearRect(0, 0, size, size);
+        this._ctx.fillStyle = '#000000';
+        this._ctx.strokeStyle = '#FFFFFF';
+        this._ctx.lineWidth = 1;
+        
+        // Arrow shape (pointing up-left)
+        this._ctx.beginPath();
+        this._ctx.moveTo(4, 4);
+        this._ctx.lineTo(4, 20);
+        this._ctx.lineTo(8, 16);
+        this._ctx.lineTo(12, 20);
+        this._ctx.lineTo(12, 16);
+        this._ctx.lineTo(16, 16);
+        this._ctx.closePath();
+        this._ctx.fill();
+        this._ctx.stroke();
+        
+        // Set hotspot to tip of arrow
+        this._hotSpot.x = 4;
+        this._hotSpot.y = 4;
+        
+        // Show the cursor
+        this._showCursor();
     }
 
     // Mouse events might be emulated, this allows
