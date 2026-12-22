@@ -160,7 +160,7 @@ Use `/api/files/download/*` only for exactly one regular file. Use `/api/archive
 | POST | `/api/files/create` | File creation payload |
 | PUT | `/api/files/rename` | `{ "oldPath": "actual/parent/name", "newName": "basename" }`; legacy `oldName`/`currentPath` remain supported |
 | DELETE | `/api/files/delete` | `{ "items": [{ "name", "isDirectory", "path"? }], "currentPath"? }`; item path is Location-relative and must match its basename |
-| POST | `/api/files/paste` | `items`, `operation` (`copy` or `move`), `targetPath`, optional source/target Location IDs and revisions |
+| POST | `/api/files/paste` | `items`, `operation` (`copy` or `cut`), `targetPath`, optional source/target Location IDs and revisions |
 | POST | `/api/files/copy` | `sourcePath`, `destinationPath`, optional source/target Location IDs and revisions |
 | POST | `/api/files/move` | `sourcePath`, `destinationPath`, optional source/target Location IDs and revisions |
 
