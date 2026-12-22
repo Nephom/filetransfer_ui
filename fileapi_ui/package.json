@@ -7,6 +7,7 @@
     "dev": "vite",
     "lint": "tsc --noEmit",
     "build": "tsc --noEmit && npm run test:i18n && vite build",
+    "test": "node --test --test-concurrency=1 checks/",
     "test:i18n": "node --test checks/i18n.test.js",
     "tauri": "tauri"
   },

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/backend/server.js",
     "dev": "node --env-file-if-exists=.env --watch src/backend/server.js",
-    "test": "node --test --test-concurrency=1",
+    "test": "node --test --test-concurrency=1 src/",
     "build:browser": "node scripts/build-browser.js",
     "check:browser": "node scripts/build-browser.js --check",
     "check:native": "node scripts/check-native-dependencies.js",
