@@ -103,6 +103,10 @@ export function useSshEntryTerminal({
   const [saveLogDestination, setSaveLogDestination] = useState("");
   const [savingLog, setSavingLog] = useState(false);
   const [startingRecording, setStartingRecording] = useState(false);
+  const [hostKeyChangeWarning, setHostKeyChangeWarning] = useState<{
+    host: string;
+    port: number;
+  } | null>(null);
 
   const profileRef = useRef(profile);
   profileRef.current = profile;
@@ -377,6 +381,15 @@ export function useSshEntryTerminal({
     }).catch((error) => {
       if (attemptRef.current !== attemptId) return;
       const detail = errorText(error);
+      
+      // Check if this is a host key change error
+      // The backend returns Ok(false) which causes a generic connection failure
+      // We check for specific patterns in the error message
+      const isHostKeyChange = detail.includes("host key") || 
+                              detail.includes("Host key") ||
+                              detail.includes("connection rejected") ||
+                              detail.includes("Connection rejected");
+      
       connectingRef.current = false;
       outputRef.current = appendSshTabOutput(outputRef.current, `${SSH_SESSION_BOUNDARY_GUARD}${detail}\n`);
       const current = liveTerminal();
@@ -384,7 +397,17 @@ export function useSshEntryTerminal({
       current?.write(`${detail}\n`);
       delete pendingRequestsRef.current[attemptId];
       setConnecting(false);
-      setNotice(translationRef.current("SSH connection failed: {{error}}", { error: formatUiError(error, translationRef.current) }));
+      
+      if (isHostKeyChange) {
+        // Host key changed - show warning dialog
+        setNotice(translationRef.current("⚠️ SSH host key has changed! This could indicate a security risk."));
+        setHostKeyChangeWarning({ 
+          host: target.host, 
+          port: target.port || 22
+        });
+      } else {
+        setNotice(translationRef.current("SSH connection failed: {{error}}", { error: formatUiError(error, translationRef.current) }));
+      }
     });
   };
 
@@ -399,6 +422,16 @@ export function useSshEntryTerminal({
     terminal?.write(`${message}\n`);
     setConnecting(false);
     setNotice(message);
+  };
+
+  const reconnect = () => {
+    // Clear the session and reconnect
+    sessionIdRef.current = "";
+    setSessionId("");
+    setConnecting(false);
+    
+    // Trigger a new connection
+    connect();
   };
 
   const disconnect = async () => {
@@ -555,6 +588,8 @@ export function useSshEntryTerminal({
     startingRecording,
     savingLog,
     savedLogPaths,
+    hostKeyChangeWarning,
+    setHostKeyChangeWarning,
     saveLogDialog: {
       open: saveLogNameOpen,
       name: saveLogName,
@@ -565,6 +600,7 @@ export function useSshEntryTerminal({
     setHost,
     focus: () => liveTerminal()?.focus(),
     connect,
+    reconnect,
     disconnect,
     cancelConnect,
     startRecording,

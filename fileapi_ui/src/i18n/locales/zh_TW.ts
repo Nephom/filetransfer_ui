@@ -1481,4 +1481,9 @@ export const zhTW: Record<string, string> = {
   "{{message}} - retrying...": "{{message}} — 正在重試…",
   "{{success}}/{{total}} {{unit}} committed; {{failed}} failed; {{cancelled}} cancelled. {{phase}}": "已提交 {{success}}/{{total}} {{unit}}；失敗 {{failed}} 項、取消 {{cancelled}} 項。{{phase}}",
   "noVNC": "noVNC",
+  "Security Warning": "安全警告",
+  "The SSH host key for": "SSH 主機金鑰",
+  "has changed!": "已變更！",
+  "This could indicate a security risk (man-in-the-middle attack). Only proceed if you expect this change.": "這可能表示安全風險（中間人攻擊）。僅在您預期此變更時繼續。",
+  "Accept and Reconnect": "接受並重新連線",
 };
