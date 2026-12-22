@@ -35,6 +35,7 @@ export type DesktopSettings = {
     overwrite: boolean;
     recursive: boolean;
     crossSourceMove: boolean;
+    sshHostKey: boolean;
   };
 };
 export type SettingsPanel = "theme" | "features" | "confirmations" | "sharing" | "history";
@@ -69,7 +70,7 @@ export const defaultDesktopSettings: DesktopSettings = {
   // Defaults to the safer, page-based link (matches the web UI's default
   // behaviour). Users who need a bare URL for BMC/tooling must opt in.
   shareLinkMode: "secure",
-  confirmations: { delete: true, overwrite: true, recursive: true, crossSourceMove: true },
+  confirmations: { delete: true, overwrite: true, recursive: true, crossSourceMove: true, sshHostKey: true },
 };
 
 // T-215: a single shared validate/merge function replaces what used to be
@@ -141,6 +142,10 @@ export const normalizeDesktopSettings = (raw: unknown): DesktopSettings => {
       (value) => typeof value === "boolean",
       defaultDesktopSettings.allowLegacySshAlgorithms,
     ),
-    confirmations: { ...defaultDesktopSettings.confirmations, ...(saved.confirmations || {}) },
+    confirmations: {
+      ...defaultDesktopSettings.confirmations,
+      ...(saved.confirmations || {}),
+      sshHostKey: saved.confirmations?.sshHostKey !== false,
+    },
   };
 };

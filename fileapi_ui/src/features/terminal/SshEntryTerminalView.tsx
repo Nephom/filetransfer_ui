@@ -1,7 +1,6 @@
 import { useAppTranslation } from "../../i18n/useAppTranslation";
 import { createPortal } from "react-dom";
 import { useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { isAbsoluteLocalPath } from "../../path-utils";
 import type { SshEntryTerminalController } from "./useSshEntryTerminal";
 
@@ -59,31 +58,17 @@ export function SshEntryTerminalView({ terminal, title, variant }: Props) {
         <h2>{t("Security Warning")}</h2>
         <p>{t("The SSH host key for")} <strong>{terminal.hostKeyChangeWarning.host}:{terminal.hostKeyChangeWarning.port}</strong> {t("has changed!")}</p>
         <p>{t("This could indicate a security risk (man-in-the-middle attack). Only proceed if you expect this change.")}</p>
+        <div style={{ overflowWrap: "anywhere" }}>
+          <strong>{t("Saved fingerprints")}</strong>
+          {terminal.hostKeyChangeWarning.oldFingerprints.map((key, index) => <div key={index}><code>{key}</code></div>)}
+          <strong>{t("New fingerprint")}</strong>
+          <div><code>{terminal.hostKeyChangeWarning.newFingerprint}</code></div>
+        </div>
         <div className="modal-actions">
           <button type="button" onClick={() => terminal.setHostKeyChangeWarning(null)}>
             {t("Cancel")}
           </button>
-          <button className="confirm" type="button" onClick={async () => {
-            try {
-              // Call the backend to confirm the host key change
-              // Note: Backend will automatically learn the new key on next connection
-              await invoke("ssh_confirm_host_key_change", {
-                host: terminal.hostKeyChangeWarning!.host,
-                port: terminal.hostKeyChangeWarning!.port,
-                oldKeyFingerprint: "unknown",
-                newKeyFingerprint: "unknown",
-              });
-              
-              // Clear the warning and reconnect
-              terminal.setHostKeyChangeWarning(null);
-              
-              // Trigger reconnection
-              terminal.reconnect();
-            } catch (error) {
-              console.error("Failed to confirm host key change:", error);
-              terminal.setHostKeyChangeWarning(null);
-            }
-          }}>
+          <button className="confirm" type="button" onClick={terminal.reconnect}>
             {t("Accept and Reconnect")}
           </button>
         </div>

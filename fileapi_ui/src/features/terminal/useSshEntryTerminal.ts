@@ -50,6 +50,23 @@ export type SshEntryTerminalOptions = {
 
 type SaveLogPaths = { raw: string; plain: string; metadata: string };
 
+type HostKeyChange = { host: string; port: number; oldFingerprints: string[]; newFingerprint: string };
+
+function readHostKeyChange(detail: string): HostKeyChange | null {
+  const prefix = "SSH_HOST_KEY_CHANGED:";
+  if (!detail.startsWith(prefix)) return null;
+  try {
+    const value = JSON.parse(detail.slice(prefix.length));
+    if (typeof value.host === "string" && Number.isInteger(value.port)
+      && Array.isArray(value.oldFingerprints) && value.oldFingerprints.length
+      && value.oldFingerprints.every((key: unknown) => typeof key === "string" && key.startsWith("SHA256:"))
+      && typeof value.newFingerprint === "string" && value.newFingerprint.startsWith("SHA256:")) return value;
+  } catch {
+    // Treat a malformed notification as an ordinary connection failure.
+  }
+  return null;
+}
+
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 // Clear leases left by a renderer reload before any new SSH terminal registers.
@@ -103,10 +120,7 @@ export function useSshEntryTerminal({
   const [saveLogDestination, setSaveLogDestination] = useState("");
   const [savingLog, setSavingLog] = useState(false);
   const [startingRecording, setStartingRecording] = useState(false);
-  const [hostKeyChangeWarning, setHostKeyChangeWarning] = useState<{
-    host: string;
-    port: number;
-  } | null>(null);
+  const [hostKeyChangeWarning, setHostKeyChangeWarning] = useState<HostKeyChange | null>(null);
 
   const profileRef = useRef(profile);
   profileRef.current = profile;
@@ -333,13 +347,14 @@ export function useSshEntryTerminal({
     if (terminal) reportSize(terminal.cols, terminal.rows);
   }, [sessionId]);
 
-  const connect = () => {
+  const connect = (approval?: HostKeyChange) => {
     const target = profileRef.current;
     if (!target) {
       setNotice(translationRef.current("Invalid SSH entry parameters."));
       return;
     }
     if (sessionIdRef.current || connectingRef.current) return;
+    setHostKeyChangeWarning(null);
     const attemptId = `${tabId}-${Date.now()}`;
     attemptRef.current = attemptId;
     connectingRef.current = true;
@@ -352,6 +367,7 @@ export function useSshEntryTerminal({
     resetTerminalConnection(terminal);
     terminal?.write(banner);
     void invoke<string>("ssh_connect", {
+      hostKeyApproval: approval ?? null,
       profile: {
         id: target.id,
         name: target.name,
@@ -380,16 +396,8 @@ export function useSshEntryTerminal({
       setNotice("");
     }).catch((error) => {
       if (attemptRef.current !== attemptId) return;
-      const detail = errorText(error);
-      
-      // Check if this is a host key change error
-      // The backend returns Ok(false) which causes a generic connection failure
-      // We check for specific patterns in the error message
-      const isHostKeyChange = detail.includes("host key") || 
-                              detail.includes("Host key") ||
-                              detail.includes("connection rejected") ||
-                              detail.includes("Connection rejected");
-      
+      const change = readHostKeyChange(errorText(error));
+      const detail = change ? translationRef.current("SSH host key changed") : errorText(error);
       connectingRef.current = false;
       outputRef.current = appendSshTabOutput(outputRef.current, `${SSH_SESSION_BOUNDARY_GUARD}${detail}\n`);
       const current = liveTerminal();
@@ -398,13 +406,9 @@ export function useSshEntryTerminal({
       delete pendingRequestsRef.current[attemptId];
       setConnecting(false);
       
-      if (isHostKeyChange) {
-        // Host key changed - show warning dialog
-        setNotice(translationRef.current("⚠️ SSH host key has changed! This could indicate a security risk."));
-        setHostKeyChangeWarning({ 
-          host: target.host, 
-          port: target.port || 22
-        });
+      if (change) {
+        setNotice(detail);
+        setHostKeyChangeWarning(change);
       } else {
         setNotice(translationRef.current("SSH connection failed: {{error}}", { error: formatUiError(error, translationRef.current) }));
       }
@@ -422,16 +426,6 @@ export function useSshEntryTerminal({
     terminal?.write(`${message}\n`);
     setConnecting(false);
     setNotice(message);
-  };
-
-  const reconnect = () => {
-    // Clear the session and reconnect
-    sessionIdRef.current = "";
-    setSessionId("");
-    setConnecting(false);
-    
-    // Trigger a new connection
-    connect();
   };
 
   const disconnect = async () => {
@@ -599,8 +593,10 @@ export function useSshEntryTerminal({
     },
     setHost,
     focus: () => liveTerminal()?.focus(),
-    connect,
-    reconnect,
+    connect: () => connect(),
+    reconnect: () => {
+      if (hostKeyChangeWarning) connect(hostKeyChangeWarning);
+    },
     disconnect,
     cancelConnect,
     startRecording,

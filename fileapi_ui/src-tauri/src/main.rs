@@ -2752,9 +2752,10 @@ fn cleanup_drag_staging(path: String) -> Result<(), String> {
 async fn ssh_connect(
     app: tauri::AppHandle,
     profile: ssh::SshProfile,
+    host_key_approval: Option<ssh::known_hosts::Change>,
     request_id: String,
 ) -> Result<String, String> {
-    ssh::connect(app, profile, request_id).await
+    ssh::connect(app, profile, request_id, host_key_approval).await
 }
 
 /// Mirrors the frontend's "Allow legacy SSH algorithms for older servers"
@@ -2771,29 +2772,9 @@ async fn ssh_install_key(profile: ssh::SshProfile) -> Result<String, String> {
     ssh::install_key(profile).await
 }
 
-/// Confirm and replace a changed SSH host key after user approval.
-/// This is called from the frontend after showing a warning dialog.
 #[tauri::command]
-fn ssh_confirm_host_key_change(
-    host: String,
-    port: u16,
-    old_key_fingerprint: String,
-    new_key_fingerprint: String,
-) -> Result<(), String> {
-    // Log the confirmation
-    let label = format!("SSH@{}:{}", host, port);
-    crate::oplog::log(
-        "WARN",
-        "ssh_host_key",
-        "user_confirmed",
-        &label,
-        "terminal",
-        &format!("User confirmed host key change: {} -> {}", old_key_fingerprint, new_key_fingerprint),
-    );
-    
-    // The actual key replacement will be handled by the next connection attempt
-    // which will see the new key and learn it automatically
-    Ok(())
+fn ssh_set_host_key_confirmation(enabled: bool) {
+    ssh::known_hosts::set_confirmation(enabled);
 }
 
 #[tauri::command]
@@ -4478,7 +4459,7 @@ fn main() {
             ssh_connect,
             ssh_set_allow_legacy_algorithms,
             ssh_install_key,
-            ssh_confirm_host_key_change,
+            ssh_set_host_key_confirmation,
             ssh_write,
             ssh_resize,
             ssh_disconnect,

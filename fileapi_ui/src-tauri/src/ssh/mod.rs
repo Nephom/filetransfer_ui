@@ -197,6 +197,8 @@ pub struct SshEvent {
 }
 
 pub struct ClientHandler {
+    approval: Option<known_hosts::Change>,
+    change: Arc<OnceLock<known_hosts::Change>>,
     host: String,
     port: u16,
 }
@@ -208,22 +210,11 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_public_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
-        match known_hosts::verify_and_learn(&self.host, self.port, server_public_key) {
-            Ok(known_hosts::HostKeyDecision::TrustedExisting)
-            | Ok(known_hosts::HostKeyDecision::TrustedNew) => Ok(true),
-            Ok(known_hosts::HostKeyDecision::ChangedOldKey(old_key, new_key)) => {
-                // Key changed - log warning and reject connection for now
-                // The frontend will need to handle this separately
-                let label = format!("SSH@{}:{}", self.host, self.port);
-                crate::oplog::log(
-                    "WARN",
-                    "ssh_host_key",
-                    "changed",
-                    &label,
-                    "terminal",
-                    &format!("Host key changed. Old: {:?}, New: {:?}. Connection rejected pending user confirmation.", old_key, new_key),
-                );
-                Ok(false) // Reject connection until user confirms
+        match known_hosts::verify_and_learn(&self.host, self.port, server_public_key, self.approval.as_ref()) {
+            Ok(None) => Ok(true),
+            Ok(Some(change)) => {
+                let _ = self.change.set(change);
+                Ok(false)
             }
             Err(error) => {
                 let label = format!("SSH@{}:{}", self.host, self.port);
@@ -783,8 +774,18 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// `profile.host:profile.port`, ignoring any `jump_host` on `profile` --
 /// used both for a plain direct connection and, when tunneling, for the
 /// jump host's own leg of the trip.
-async fn connect_direct(profile: &SshProfile) -> Result<client::Handle<ClientHandler>, String> {
+fn connection_error(change: &OnceLock<known_hosts::Change>, fallback: String) -> String {
+    match change.get() {
+        Some(details) => format!("SSH_HOST_KEY_CHANGED:{}", serde_json::json!(details)),
+        None => fallback,
+    }
+}
+
+async fn connect_direct(profile: &SshProfile, approval: Option<&known_hosts::Change>) -> Result<client::Handle<ClientHandler>, String> {
+    let change = Arc::new(OnceLock::new());
     let handler = ClientHandler {
+        approval: approval.cloned(),
+        change: change.clone(),
         host: profile.host.clone(),
         port: profile.port,
     };
@@ -796,7 +797,7 @@ async fn connect_direct(profile: &SshProfile) -> Result<client::Handle<ClientHan
     .await
     {
         Ok(Ok(handle)) => Ok(handle),
-        Ok(Err(error)) => Err(format!("Unable to connect: {error}")),
+        Ok(Err(error)) => Err(connection_error(&change, format!("Unable to connect: {error}"))),
         Err(_) => Err(format!(
             "Connection to {}:{} timed out after {} seconds.",
             profile.host,
@@ -818,13 +819,17 @@ async fn connect_direct(profile: &SshProfile) -> Result<client::Handle<ClientHan
 /// established, because dropping it would tear down the tunneled channel
 /// the returned handle's traffic flows over.
 async fn connect_transport(profile: &SshProfile) -> Result<ClientSession, String> {
+    connect_with_approval(profile, None).await
+}
+
+async fn connect_with_approval(profile: &SshProfile, approval: Option<&known_hosts::Change>) -> Result<ClientSession, String> {
     let jump_host = profile
         .jump_host
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let Some(jump_host) = jump_host else {
-        let handle = connect_direct(profile).await?;
+        let handle = connect_direct(profile, approval).await?;
         return Ok(ClientSession {
             handle,
             jump_handle: None,
@@ -846,7 +851,7 @@ async fn connect_transport(profile: &SshProfile) -> Result<ClientSession, String
         jump_private_key_path: None,
         jump_profile_id: None,
     };
-    let mut jump_handle = connect_direct(&jump_profile).await?;
+    let mut jump_handle = connect_direct(&jump_profile, approval).await?;
     authenticate(&mut jump_handle, &jump_profile)
         .await
         .map_err(|error| format!("Jump host authentication failed: {error}"))?;
@@ -860,7 +865,10 @@ async fn connect_transport(profile: &SshProfile) -> Result<ClientSession, String
             )
         })?;
     let stream = channel.into_stream();
+    let change = Arc::new(OnceLock::new());
     let handler = ClientHandler {
+        approval: approval.cloned(),
+        change: change.clone(),
         host: profile.host.clone(),
         port: profile.port,
     };
@@ -876,10 +884,10 @@ async fn connect_transport(profile: &SshProfile) -> Result<ClientSession, String
         )
     })?
     .map_err(|error| {
-        format!(
+        connection_error(&change, format!(
             "Unable to connect to {}:{} via jump host {}: {error}",
             profile.host, profile.port, jump_profile.host
-        )
+        ))
     })?;
     Ok(ClientSession {
         handle,
@@ -976,6 +984,7 @@ pub async fn connect(
     app: tauri::AppHandle,
     profile: SshProfile,
     request_id: String,
+    approval: Option<known_hosts::Change>,
 ) -> Result<String, String> {
     let operation_id = uuid::Uuid::new_v4().to_string();
     let started = std::time::Instant::now();
@@ -993,7 +1002,7 @@ pub async fn connect(
         "terminal",
         &serde_json::json!({"operationId": operation_id, "requestId": request_id, "sessionId": session_id, "target": format!("{}:{}", profile.host, profile.port)}).to_string(),
     );
-    let mut session = match connect_transport(&profile).await {
+    let mut session = match connect_with_approval(&profile, approval.as_ref()).await {
         Ok(session) => session,
         Err(message) => {
             crate::oplog::log(

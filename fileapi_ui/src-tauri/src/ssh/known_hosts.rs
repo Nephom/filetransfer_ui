@@ -1,99 +1,190 @@
-// Host key (server identity) verification against the app's SSH storage
-// directory (`~/.ssh/known_hosts` on Unix, or the portable Windows directory)
-// file, using the same TOFU (trust-on-first-use) semantics as OpenSSH's
-// `StrictHostKeyChecking=accept-new`: a host never seen before is learned and
-// trusted. A changed key is replaced for the exact host and port after it is
-// recorded in the operation log.
-//
-// This does not touch user authentication keys (private/public key pairs used
-// to prove the *client's* identity) — that is handled separately in `keys.rs`.
+// Trust a new host on first use. A replacement requires a matching approval
+// on a fresh handshake unless the user explicitly disabled confirmations.
+use russh::keys::{
+    known_hosts::{known_host_keys_path, learn_known_hosts_path},
+    HashAlg, PublicKey,
+};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
-use russh::keys::PublicKey;
-use std::fs;
-use std::path::PathBuf;
+static CONFIRM: AtomicBool = AtomicBool::new(true);
+static FILE_LOCK: Mutex<()> = Mutex::new(());
 
-pub enum HostKeyDecision {
-    /// The presented key matches the one already recorded for this host.
-    TrustedExisting,
-    /// The host had no recorded key; it has now been learned and trusted.
-    TrustedNew,
-    /// The host key changed; return old and new keys for UI confirmation.
-    ChangedOldKey(PublicKey, PublicKey),
+pub fn set_confirmation(enabled: bool) {
+    CONFIRM.store(enabled, Ordering::SeqCst);
 }
 
-fn known_hosts_path() -> Result<PathBuf, String> {
-    let ssh_dir = crate::ssh_storage_dir()?;
-    Ok(ssh_dir.join("known_hosts"))
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    host: String,
+    port: u16,
+    old_fingerprints: Vec<String>,
+    new_fingerprint: String,
 }
 
-/// Verify (and, if necessary, learn) a server's host key. Mirrors OpenSSH's
-/// `accept-new` behaviour for new hosts, while replacing a changed key for
-/// this exact host and port so a rebuilt server can reconnect.
-pub fn verify_and_learn(host: &str, port: u16, key: &PublicKey) -> Result<HostKeyDecision, String> {
-    let path = known_hosts_path()?;
+pub fn verify_and_learn(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    approval: Option<&Change>,
+) -> Result<Option<Change>, String> {
+    let path = crate::ssh_storage_dir()?.join("known_hosts");
+    let _guard = FILE_LOCK.lock().map_err(|e| e.to_string())?;
+    verify(
+        &path,
+        host,
+        port,
+        key,
+        approval,
+        CONFIRM.load(Ordering::SeqCst),
+    )
+    .map_err(|e| e.to_string())
+}
 
-    let recorded = russh::keys::known_hosts::known_host_keys_path(host, port, &path)
-        .map_err(|error| error.to_string())?;
-
-    match recorded {
-        keys if keys.is_empty() => {
-            russh::keys::known_hosts::learn_known_hosts_path(host, port, key, &path)
-                .map_err(|error| error.to_string())?;
-            Ok(HostKeyDecision::TrustedNew)
+fn verify(
+    path: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    approval: Option<&Change>,
+    confirm: bool,
+) -> Result<Option<Change>, Box<dyn std::error::Error>> {
+    if host.is_empty() || host.contains([',', '|', '#']) || host.chars().any(char::is_whitespace) {
+        return Err("Invalid SSH hostname".into());
+    }
+    let before = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let recorded = known_host_keys_path(host, port, path)?;
+    if recorded.iter().any(|(_, k)| k == key) {
+        return Ok(None);
+    }
+    if recorded.is_empty() {
+        if approval.is_some_and(|a| a.host == host && a.port == port) {
+            return Err("SSH host record disappeared during confirmation".into());
         }
-        keys if keys.iter().any(|(_, known)| known == key) => Ok(HostKeyDecision::TrustedExisting),
-        keys => {
-            // Key changed - return both old and new keys for UI confirmation
-            // Do NOT replace automatically; let the caller decide
-            let old_key = keys.first().map(|(_, k)| k.clone());
-            if let Some(old_key) = old_key {
-                Ok(HostKeyDecision::ChangedOldKey(old_key, key.clone()))
-            } else {
-                // Fallback: should not happen, but handle gracefully
-                Err("No recorded keys found for host".to_string())
+        learn_known_hosts_path(host, port, key, path)?;
+        return Ok(None);
+    }
+    let change = Change {
+        host: host.to_owned(),
+        port,
+        old_fingerprints: recorded
+            .iter()
+            .map(|(_, k)| k.fingerprint(HashAlg::Sha256).to_string())
+            .collect(),
+        new_fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+    };
+    if confirm && approval != Some(&change) {
+        return Ok(Some(change));
+    }
+
+    // Preserve comments and unrelated hosts, including aliases sharing a line.
+    // Refuse ambiguous or hashed entries instead of rewriting another host.
+    let label = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let mut output =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing known_hosts parent")?)?;
+    let mut replaced = 0;
+    for line in std::str::from_utf8(&before)?.split_inclusive('\n') {
+        if let Some((names, detail)) = line.split_once(' ') {
+            if names.split(',').any(|name| name == label) {
+                let parsed = PublicKey::from_openssh(detail.trim_end())?;
+                if !recorded.iter().any(|(_, old)| *old == parsed) {
+                    return Err("Unexpected SSH host record".into());
+                }
+                replaced += 1;
+                let remaining = names
+                    .split(',')
+                    .filter(|name| *name != label)
+                    .collect::<Vec<_>>();
+                if !remaining.is_empty() {
+                    write!(output, "{} {}", remaining.join(","), detail)?;
+                }
+                continue;
             }
         }
+        output.write_all(line.as_bytes())?;
     }
-}
-
-fn replace_known_host_lines(path: &std::path::Path, old_lines: &[usize]) -> Result<(), String> {
-    let contents = fs::read_to_string(path).map_err(|error| {
-        format!(
-            "Unable to read SSH known_hosts at {}: {error}",
-            path.display()
-        )
-    })?;
-    let mut filtered = String::new();
-    for (index, line) in contents.lines().enumerate() {
-        if !old_lines.contains(&(index + 1)) {
-            filtered.push_str(line);
-            filtered.push('\n');
-        }
+    if replaced != recorded.len() || fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err("Review the SSH known_hosts entry manually before reconnecting".into());
     }
-    fs::write(path, filtered).map_err(|error| {
-        format!(
-            "Unable to replace SSH known_hosts at {}: {error}",
-            path.display()
-        )
-    })
+    writeln!(output, "\n{label} {}", key.to_openssh()?)?;
+    output.as_file().sync_all()?;
+    if fs::read(path)? != before {
+        return Err("SSH known_hosts changed during confirmation".into());
+    }
+    output.persist(path)?;
+    crate::oplog::log(
+        "WARN",
+        "ssh_host_key",
+        if confirm {
+            "user_confirmed"
+        } else {
+            "automatic_replacement"
+        },
+        &label,
+        "terminal",
+        &format!(
+            "{} -> {}",
+            change.old_fingerprints.join(", "),
+            change.new_fingerprint
+        ),
+    );
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::replace_known_host_lines;
-    use std::fs;
-
+    use super::*;
     #[test]
-    fn removes_only_the_recorded_conflicting_lines() {
-        let directory =
-            std::env::temp_dir().join(format!("fileapi-known-hosts-test-{}", std::process::id()));
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("known_hosts");
-        fs::write(&path, "keep-a\nremove\nkeep-b\n").unwrap();
-
-        replace_known_host_lines(&path, &[2]).unwrap();
-
-        assert_eq!(fs::read_to_string(path).unwrap(), "keep-a\nkeep-b\n");
-        fs::remove_dir_all(directory).unwrap();
+    fn change_requires_matching_fingerprints_and_preserves_other_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let old = PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ",
+        )
+        .unwrap();
+        let new = PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G2sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X",
+        )
+        .unwrap();
+        let original = format!("# keep\nlab,alias {}\n", old.to_openssh().unwrap());
+        fs::write(&path, &original).unwrap();
+        let change = verify(&path, "lab", 22, &new, None, true).unwrap().unwrap();
+        let mut stale = change.clone();
+        stale.new_fingerprint.clear();
+        assert!(verify(&path, "lab", 22, &new, Some(&stale), true)
+            .unwrap()
+            .is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(verify(&path, "lab", 22, &new, Some(&change), true)
+            .unwrap()
+            .is_none());
+        assert!(verify(&path, "lab", 22, &new, None, true)
+            .unwrap()
+            .is_none());
+        assert!(verify(&path, "alias", 22, &old, None, true)
+            .unwrap()
+            .is_none());
+        assert!(verify(&path, "lab", 22, &old, None, false)
+            .unwrap()
+            .is_none());
+        assert!(verify(&path, "lab", 22, &old, None, true)
+            .unwrap()
+            .is_none());
     }
 }

@@ -180,6 +180,7 @@ export function SettingsModal({
           ["delete", t("Delete"), t("Deleting files or folders can permanently remove data.")],
           ["overwrite", t("Overwrite"), t("Replacing an existing destination can destroy its current contents.")],
           ["recursive", t("Recursive operations"), t("Applying an operation to a folder also affects its descendants.")],
+          ["sshHostKey", t("Confirm SSH host key changes"), t("Turning this off automatically trusts changed SSH keys for all hosts. Use only in isolated labs.")],
           ["crossSourceMove", t("Cross-source move"), t("Moving between sources uses copy and verification before source deletion.")],
         ] as const).map(([key, label, description]) => (
           <label className="settings-check" key={key}>

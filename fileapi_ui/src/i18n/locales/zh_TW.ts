@@ -1485,5 +1485,10 @@ export const zhTW: Record<string, string> = {
   "The SSH host key for": "SSH 主機金鑰",
   "has changed!": "已變更！",
   "This could indicate a security risk (man-in-the-middle attack). Only proceed if you expect this change.": "這可能表示安全風險（中間人攻擊）。僅在您預期此變更時繼續。",
+  "Confirm SSH host key changes": "確認 SSH 主機金鑰變更",
+  "Turning this off automatically trusts changed SSH keys for all hosts. Use only in isolated labs.": "關閉後會自動信任所有主機變更的 SSH 金鑰。僅建議在隔離的實驗室環境使用。",
+  "SSH host key changed": "SSH 主機金鑰已變更",
+  "Saved fingerprints": "已儲存的指紋",
+  "New fingerprint": "新指紋",
   "Accept and Reconnect": "接受並重新連線",
 };

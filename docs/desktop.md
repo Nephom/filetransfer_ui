@@ -28,7 +28,12 @@ writing a reversible plaintext or Base64 fallback.
 
 SSH host verification uses a known-hosts file with TOFU semantics: a new host
 key is recorded, an existing matching key is accepted, and a changed key is
-rejected. Private key files remain on the local machine.
+rejected by default. Compare the saved and new SHA-256 fingerprints with
+the server administrator. Accept and Reconnect checks the host, port and
+both fingerprints again before updating the file. Cancel preserves the old key.
+Settings → Risk confirmations → Confirm SSH host key changes applies to all
+hosts. Disabling it automatically accepts replacements and is intended only
+for isolated labs. Private key files remain on the local machine.
 
 ## Local Filesystem Boundary
 

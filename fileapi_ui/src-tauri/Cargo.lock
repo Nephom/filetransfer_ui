@@ -3201,6 +3201,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-drag",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",

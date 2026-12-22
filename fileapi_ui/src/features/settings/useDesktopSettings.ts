@@ -88,6 +88,9 @@ export function useDesktopSettings({ setNotice }: UseDesktopSettingsParams) {
       enabled: desktopSettings.operationLogEnabled,
       level: desktopSettings.operationLogLevel,
     }).catch(() => {});
+    void invoke("ssh_set_host_key_confirmation", {
+      enabled: desktopSettings.confirmations.sshHostKey,
+    }).catch((error) => console.error("Unable to apply SSH host key confirmation setting", error));
     // Mirror the "allow legacy SSH algorithms" toggle the same way, so a
     // change takes effect on the very next connect attempt (terminal, SFTP
     // browser, or key install) instead of only after restarting the app.

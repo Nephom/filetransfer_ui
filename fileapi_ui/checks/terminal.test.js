@@ -318,6 +318,29 @@ test("an older reset callback cannot make a newer connection boundary ready", ()
   assert.equal(second.ready, true);
 });
 
+test("changed SSH keys require approval for the exact host and fingerprints", async (t) => {
+  const change = { host: "host", port: 22, oldFingerprints: ["SHA256:old"], newFingerprint: "SHA256:new" };
+  const h = await harness(t);
+  h.bridge.onExit("x", { sessionId: "a-session", requestId: h.requestId(), data: "Connection closed." });
+  await h.settle();
+  const fail = async () => {
+    h.setConnectResult(Promise.reject(new Error("SSH_HOST_KEY_CHANGED:" + JSON.stringify(change))));
+    h.ctl.connect();
+    await h.settle();
+    assert.deepEqual(h.ctl.hostKeyChangeWarning, change);
+  };
+  await fail();
+  h.ctl.setHostKeyChangeWarning(null);
+  await h.settle();
+  assert.equal(h.calls.filter(c => c.command === "ssh_connect").length, 2);
+  await fail();
+  h.setConnectResult("approved-session");
+  h.ctl.reconnect();
+  await h.settle();
+  assert.deepEqual(h.calls.filter(c => c.command === "ssh_connect").at(-1).args.hostKeyApproval, change);
+  assert.equal(h.ctl.connected, true);
+});
+
 test("an SSH entry connects on its own and reports the connection to its owner", async (t) => {
   const h = await harness(t);
   const connectCalls = h.calls.filter((call) => call.command === "ssh_connect");
