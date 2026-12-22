@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "lint": "tsc --noEmit",
-    "build": "tsc --noEmit && npm run test:i18n && vite build",
+    "lint": "node ./node_modules/typescript/bin/tsc --noEmit",
+    "build": "npm run lint && npm run test:i18n && vite build",
     "test": "node --test --test-concurrency=1 checks/",
     "test:i18n": "node --test checks/i18n.test.js",
     "tauri": "tauri"
@@ -28,7 +28,7 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
-    "typescript": "^7.0.2",
+    "typescript": "7.1.2",
     "typescript-api": "npm:@typescript/typescript6@^6.0.2",
     "vite": "^8.4.1"
   },
