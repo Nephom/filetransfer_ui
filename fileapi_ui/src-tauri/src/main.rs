@@ -28,7 +28,6 @@ static CANCELLED_TRANSFER_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(
 static API_CLIENTS: OnceLock<Mutex<HashMap<bool, Client>>> = OnceLock::new();
 static DOWNLOAD_CLIENTS: OnceLock<Mutex<HashMap<bool, Client>>> = OnceLock::new();
 static UPLOAD_CLIENTS: OnceLock<Mutex<HashMap<bool, Client>>> = OnceLock::new();
-static SESSION_COOKIE_JARS: OnceLock<Mutex<HashMap<bool, Arc<Jar>>>> = OnceLock::new();
 static API_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<ApiSession>>>> = OnceLock::new();
 static UPLOAD_ATTEMPTS: OnceLock<Mutex<HashMap<String, Arc<UploadCancellation>>>> = OnceLock::new();
 
@@ -627,8 +626,8 @@ fn request_client(
             .ok_or_else(|| "Unknown or cleared API session".to_string())?;
         return session.client(url, ignore_tls_errors, download, upload);
     }
-    // Omitted handles retain the generic REST client behavior. An invalid
-    // supplied handle must never fall through to these shared cookie jars.
+    // REST entries supply their own Cookie headers. Only a valid API
+    // session may retain response cookies across requests.
     if upload {
         upload_client(ignore_tls_errors)
     } else if download {
@@ -645,13 +644,8 @@ fn api_client(ignore_tls_errors: bool) -> Result<Client, String> {
             return Ok(client.clone());
         }
     }
-    let jar = session_cookie_jar(ignore_tls_errors)?;
     let client = Client::builder()
         .timeout(Duration::from_secs(30))
-        // Keep the server's HttpOnly session cookie in the native client and
-        // attach it to later requests. This is the desktop equivalent of the
-        // browser automatically sending an HttpOnly cookie.
-        .cookie_provider(jar)
         // This is intentionally opt-in for private, self-signed servers.
         .danger_accept_invalid_certs(ignore_tls_errors)
         .danger_accept_invalid_hostnames(ignore_tls_errors)
@@ -671,11 +665,9 @@ fn download_client(ignore_tls_errors: bool) -> Result<Client, String> {
             return Ok(client.clone());
         }
     }
-    let jar = session_cookie_jar(ignore_tls_errors)?;
     let client = Client::builder()
         .timeout(Duration::from_secs(300))
         .no_gzip()
-        .cookie_provider(jar)
         .danger_accept_invalid_certs(ignore_tls_errors)
         .danger_accept_invalid_hostnames(ignore_tls_errors)
         .build()
@@ -694,13 +686,11 @@ fn upload_client(ignore_tls_errors: bool) -> Result<Client, String> {
             return Ok(client.clone());
         }
     }
-    let jar = session_cookie_jar(ignore_tls_errors)?;
     let client = Client::builder()
         // Individual multipart readers enforce the ten-minute per-file limit.
         // The request itself may contain many files, so this is only a generous
         // fallback for callers that do not provide the file-count-aware limit.
         .timeout(Duration::from_secs(24 * 60 * 60))
-        .cookie_provider(jar)
         .danger_accept_invalid_certs(ignore_tls_errors)
         .danger_accept_invalid_hostnames(ignore_tls_errors)
         .build()
@@ -710,20 +700,6 @@ fn upload_client(ignore_tls_errors: bool) -> Result<Client, String> {
         .map_err(|error| error.to_string())?
         .insert(ignore_tls_errors, client.clone());
     Ok(client)
-}
-
-fn session_cookie_jar(ignore_tls_errors: bool) -> Result<Arc<Jar>, String> {
-    let jars = SESSION_COOKIE_JARS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = jars.lock() {
-        if let Some(jar) = cache.get(&ignore_tls_errors) {
-            return Ok(jar.clone());
-        }
-    }
-    let jar = Arc::new(Jar::default());
-    jars.lock()
-        .map_err(|error| error.to_string())?
-        .insert(ignore_tls_errors, jar.clone());
-    Ok(jar)
 }
 
 fn apply_headers(
@@ -1628,28 +1604,90 @@ fn resolve_local_new_path(path: &str) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
-fn copy_local_entry(source: &Path, destination: &Path) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_exclusive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn rename_exclusive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut value: Vec<_> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        value.push(0);
+        Ok(value)
+    }
+
+    let from = wide(source)?;
+    let to = wide(destination)?;
+    // SAFETY: Both NUL-terminated buffers live through the call. MoveFileW
+    // rejects an existing destination instead of replacing it.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn unique_destination(
+    requested: &Path,
+    mut create: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let name = requested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut candidate = requested.to_owned();
+    for attempt in 1..=u32::MAX {
+        match create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = requested.with_file_name(dedupe_candidate_name(name, attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+fn copy_local_entry(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{self, ErrorKind};
+    let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
-        return Err("Symbolic links are not supported in local transfers".to_string());
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Symbolic links are not supported in local transfers",
+        ));
     }
     if metadata.is_dir() {
-        std::fs::create_dir_all(destination).map_err(|error| error.to_string())?;
-        let mut entries = std::fs::read_dir(source)
-            .map_err(|error| error.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        entries.sort_by_key(|entry| entry.path());
-        for entry in entries {
-            copy_local_entry(&entry.path(), &destination.join(entry.file_name()))?;
+        fs::create_dir(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            // Only a collision at the root may trigger a new destination.
+            copy_local_entry(&entry.path(), &destination.join(entry.file_name()))
+                .map_err(io::Error::other)?;
         }
     } else if metadata.is_file() {
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        std::fs::copy(source, destination).map_err(|error| error.to_string())?;
+        let mut input = fs::File::open(source)?;
+        let mut output = fs::File::create_new(destination)?;
+        io::copy(&mut input, &mut output)?;
+        output.set_permissions(metadata.permissions())?;
     } else {
-        return Err("Only regular files and directories are supported".to_string());
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Only regular files and directories are supported",
+        ));
     }
     Ok(())
 }
@@ -1671,106 +1709,37 @@ fn local_create_directory(path: String) -> Result<(), String> {
 #[tauri::command]
 fn local_rename_path(old_path: String, new_path: String) -> Result<String, String> {
     let old_resolved = resolve_local_transfer_path(&old_path)?;
-    let mut new_resolved = resolve_local_new_path(&new_path)?;
-    if new_resolved != old_resolved && new_resolved.exists() {
-        let name = new_resolved
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| "Invalid local path".to_string())?
-            .to_string();
-        let parent = new_resolved
-            .parent()
-            .ok_or_else(|| "Invalid local path".to_string())?
-            .to_path_buf();
-        let mut attempt = 1;
-        loop {
-            let candidate = parent.join(dedupe_candidate_name(&name, attempt));
-            if !candidate.exists() {
-                new_resolved = candidate;
-                break;
-            }
-            attempt += 1;
-        }
+    let requested = resolve_local_new_path(&new_path)?;
+    if requested == old_resolved {
+        return local_transfer_display_path(&old_resolved);
     }
-    std::fs::rename(&old_resolved, &new_resolved).map_err(|error| error.to_string())?;
-    Ok(new_resolved
-        .strip_prefix(canonicalize(local_home()?)?)
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| new_resolved.display().to_string().replace('\\', "/")))
+    let renamed = unique_destination(&requested, |path| rename_exclusive(&old_resolved, path))
+        .map_err(|error| error.to_string())?;
+    local_transfer_display_path(&renamed)
 }
 
 #[tauri::command]
 fn local_transfer_path(old_path: String, new_path: String) -> Result<LocalTransferResult, String> {
     let source = resolve_local_read_entry(&old_path)?;
     let source_can_write = resolve_local_transfer_path(&old_path).is_ok();
-    let mut destination = resolve_local_new_path(&new_path)?;
-    if source == destination || destination.starts_with(&source) {
+    let requested = resolve_local_new_path(&new_path)?;
+    if requested.starts_with(&source) {
         return Err("Transfer paths must not be equal or contain one another".to_string());
     }
-    if destination.exists() {
-        let name = destination
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| "Invalid local path".to_string())?
-            .to_string();
-        let parent = destination
-            .parent()
-            .ok_or_else(|| "Invalid local path".to_string())?
-            .to_path_buf();
-        let mut attempt = 1;
-        loop {
-            let candidate = parent.join(dedupe_candidate_name(&name, attempt));
-            if !candidate.exists() {
-                destination = candidate;
-                break;
+    if source_can_write {
+        match unique_destination(&requested, |path| rename_exclusive(&source, path)) {
+            Ok(destination) => {
+                return Ok(LocalTransferResult {
+                    path: local_transfer_display_path(&destination)?,
+                    moved: true,
+                })
             }
-            attempt += 1;
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(error) => return Err(error.to_string()),
         }
     }
-
-    // Retry mechanism for race conditions: if rename fails due to destination existing,
-    // regenerate a unique name and try again
-    let mut attempt = 1;
-    let max_attempts = 10;
-    
-    while attempt <= max_attempts {
-        if source_can_write {
-            match std::fs::rename(&source, &destination) {
-                Ok(_) => {
-                    return Ok(LocalTransferResult {
-                        path: local_transfer_display_path(&destination)?,
-                        moved: true,
-                    });
-                }
-                Err(e) => {
-                    // Check if error is due to destination already exists
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        // Generate new unique name
-                        let name = destination
-                            .file_name()
-                            .and_then(|value| value.to_str())
-                            .ok_or_else(|| "Invalid local path".to_string())?
-                            .to_string();
-                        let parent = destination
-                            .parent()
-                            .ok_or_else(|| "Invalid local path".to_string())?
-                            .to_path_buf();
-                        
-                        destination = parent.join(dedupe_candidate_name(&name, attempt));
-                        attempt += 1;
-                        continue;
-                    } else {
-                        // Other error, break and fall through to copy
-                        break;
-                    }
-                }
-            }
-        } else {
-            break;
-        }
-    }
-
-    copy_local_entry(&source, &destination)?;
+    let destination = unique_destination(&requested, |path| copy_local_entry(&source, path))
+        .map_err(|error| error.to_string())?;
     let moved = if source_can_write {
         if std::fs::metadata(&source)
             .map_err(|error| error.to_string())?
@@ -3762,13 +3731,42 @@ mod native_session_tests {
             .client("https://example.com/download", false, true, false)
             .unwrap();
         assert_eq!(session.clients.lock().unwrap().len(), 3);
-        // The generic REST jar is separate, and clearing a native handle must
-        // not remove it or an unrelated native session.
-        let generic = session_cookie_jar(false).unwrap();
-        assert!(!Arc::ptr_eq(&generic, &session.jar));
-        let id = create_api_session("https://example.com".into(), None).unwrap();
-        clear_api_session(id).unwrap();
-        assert!(Arc::ptr_eq(&generic, &session_cookie_jar(false).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn generic_rest_clients_only_send_explicit_cookies() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for explicit in [false, false, false, false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                assert!(!request.contains("entry=first"));
+                assert_eq!(request.contains("cookie: entry=manual"), explicit);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: entry=first; Path=/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            }
+        });
+        for (download, upload) in [(false, false), (false, false), (true, false), (false, true)] {
+            request_client(&url, None, false, download, upload)
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap();
+        }
+        api_client(false)
+            .unwrap()
+            .get(&url)
+            .header("Cookie", "entry=manual")
+            .send()
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[test]
@@ -4557,7 +4555,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize, compress_items_blocking, dedupe_candidate_name, extract_zip_blocking,
+        canonicalize, compress_items_blocking, copy_local_entry, dedupe_candidate_name,
+        extract_zip_blocking, rename_exclusive, unique_destination,
         is_elevated, is_local_read_scope, MAX_EXTRACT_TOTAL_BYTES,
         is_within_home_or_elevated, local_create_directory, local_delete_path, local_display_path,
         local_list_directory, local_rename_path, local_roots, local_transfer_path,
@@ -4769,6 +4768,36 @@ mod tests {
             local_delete_path("renamed.txt".into(), false).expect("HOME delete should work");
             assert!(!home.join("renamed.txt").exists());
             assert!(local_create_directory("../outside".into()).is_err());
+        });
+    }
+
+    #[test]
+    fn local_collisions_preserve_competing_files_and_directories() {
+        with_temp_home(|home| {
+            let source = home.join("input.txt");
+            let target = home.join("output.txt");
+            fs::write(&source, b"source").unwrap();
+            let mut first = true;
+            let renamed = unique_destination(&target, |candidate| {
+                if first {
+                    first = false;
+                    fs::write(candidate, b"other")?;
+                }
+                rename_exclusive(&source, candidate)
+            })
+            .unwrap();
+            assert_eq!(renamed, home.join("output_(1).txt"));
+            assert_eq!(fs::read(&renamed).unwrap(), b"source");
+            assert!(copy_local_entry(&renamed, &target).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"other");
+            let directory = home.join("dir");
+            fs::create_dir(&directory).unwrap();
+            assert!(copy_local_entry(&directory, &directory).is_err());
+            fs::write(&source, b"new").unwrap();
+            let moved = local_transfer_path("input.txt".into(), "output.txt".into()).unwrap();
+            assert_eq!(moved.path, "output_(2).txt");
+            assert!(moved.moved);
+            assert_eq!(fs::read(&target).unwrap(), b"other");
         });
     }
 
