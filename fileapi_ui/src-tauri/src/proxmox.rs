@@ -518,15 +518,28 @@ async fn start_session_inner(entry: VncEntry, session_id: String) -> Result<VncC
     let connection_id = id.clone();
     let task_connection_id = connection_id.clone();
     tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
-            // Take the entry out of the map first so the lock is not held for
-            // `relay()`'s whole duration (a streaming WebSocket<->TCP relay
-            // that runs until the VNC session disconnects) -- otherwise any
-            // other VNC connection's own cleanup here would block on this
-            // lock until this unrelated session ends.
-            let pending_connection = pending().lock().await.remove(&task_connection_id);
-            if let Some(pending_connection) = pending_connection {
-                let _ = relay(stream, task_connection_id, pending_connection).await;
+        // Add timeout to prevent listener leak if client never connects (Issue #271)
+        match tokio::time::timeout(std::time::Duration::from_secs(300), listener.accept()).await {
+            Ok(Ok((stream, _))) => {
+                // Take the entry out of the map first so the lock is not held for
+                // `relay()`'s whole duration (a streaming WebSocket<->TCP relay
+                // that runs until the VNC session disconnects) -- otherwise any
+                // other VNC connection's own cleanup here would block on this
+                // lock until this unrelated session ends.
+                let pending_connection = pending().lock().await.remove(&task_connection_id);
+                if let Some(pending_connection) = pending_connection {
+                    let _ = relay(stream, task_connection_id, pending_connection).await;
+                }
+            }
+            Ok(Err(error)) => {
+                crate::oplog::log("ERROR", "vnc_listener_accept", "failed", "", "", &format!("error: {}", error));
+                // Clean up pending connection on accept error
+                pending().lock().await.remove(&task_connection_id);
+            }
+            Err(_) => {
+                crate::oplog::log("WARN", "vnc_listener_timeout", "timeout", "", "", "VNC listener timeout - no client connected within 5 minutes");
+                // Clean up pending connection on timeout
+                pending().lock().await.remove(&task_connection_id);
             }
         }
     });

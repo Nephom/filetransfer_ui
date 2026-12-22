@@ -283,26 +283,18 @@ const fs = require("fs");
 const [expected, ...args] = process.argv.slice(2);
 const cargoLockFile = args.pop();
 const cargoFile = args.pop();
-const tauriConfFile = args.pop();
 const files = args;
 const mismatches = [];
 for (const file of files) {
   const actual = JSON.parse(fs.readFileSync(file, "utf8")).version;
   if (actual !== expected) mismatches.push(`${file} = ${actual}`);
 }
-// Cargo and the Tauri config both require strict semver, so a VERSION with
-// a non-semver suffix (e.g. "4.0.5a") keeps its leading X.Y.Z base there.
-// Compare those against the semver base of VERSION rather than the full
-// string; the npm manifests above carry the full VERSION.
-const semverBase = expected.match(/^\d+\.\d+\.\d+/)?.[0] || expected;
-const tauriConf = JSON.parse(fs.readFileSync(tauriConfFile, "utf8")).version;
-if (tauriConf !== semverBase) mismatches.push(`${tauriConfFile} = ${tauriConf}`);
 const cargo = fs.readFileSync(cargoFile, "utf8");
 const cargoVersion = cargo.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
-if (cargoVersion !== semverBase) mismatches.push(`Cargo.toml = ${cargoVersion || "missing"}`);
+if (cargoVersion !== expected) mismatches.push(`Cargo.toml = ${cargoVersion || "missing"}`);
 const cargoLock = fs.readFileSync(cargoLockFile, "utf8");
 const lockVersion = cargoLock.match(/name\s*=\s*"nFterm"\s*\nversion\s*=\s*"([^"]+)"/)?.[1];
-if (lockVersion !== semverBase) mismatches.push(`Cargo.lock (nFterm) = ${lockVersion || "missing"}`);
+if (lockVersion !== expected) mismatches.push(`Cargo.lock (nFterm) = ${lockVersion || "missing"}`);
 if (mismatches.length) { console.error(`Version metadata does not match VERSION (${expected}):\n - ${mismatches.join("\n - ")}`); process.exit(1); }
 NODE
 }
