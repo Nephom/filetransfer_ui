@@ -44,6 +44,7 @@ class UploadAPI {
   constructor(options = {}) {
     this.router = express.Router();
     this.transfers = options.transferManager || transferManager;
+    this.validateInput = options.validateInput || ((_req, _res, next) => next());
     this.authenticate = options.authenticate || ((...args) => require('../middleware/auth').authenticate(...args));
     this.getConfig = options.getConfig || (key => require('../config').get(key));
     this.fs = options.fs || fs;
@@ -153,12 +154,12 @@ class UploadAPI {
 
   _setupRoutes() {
     const auth = (req, res, next) => Promise.resolve(this.authenticate(req, res, next)).catch(error => this._respondError(res, error, req));
-    const route = fn => (req, res) => Promise.resolve().then(() => {
+    const route = fn => [this.validateInput, (req, res) => Promise.resolve().then(() => {
       if (Object.keys(req.query || {}).some(key => /token|password|authorization/i.test(key))) {
         throw fault(400, 'Body/query credentials are not supported');
       }
       return fn(req, res);
-    }).catch(error => this._respondError(res, error, req));
+    }).catch(error => this._respondError(res, error, req))];
     this.router.post('/upload/batches', auth, express.json({ limit: '20kb' }), route(async (req, res) => {
       const body = req.body;
       if (!body || Array.isArray(body) || Object.keys(body).some(key => !['path', 'clientAttemptId'].includes(key)) ||

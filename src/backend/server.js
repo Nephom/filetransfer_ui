@@ -48,7 +48,6 @@ const { listModels } = require('./ai/openai-compatible');
 const { AnalysisQueue } = require('./ai/analysis-queue');
 const { DEFAULT_SYSTEM_PROMPT } = require('./ai/prompt');
 const { SecretStore } = require('./terminal/secret-store');
-const { lazyJsonParser } = require('./utils/lazy-json-parser');
 const { HostKeyStore } = require('./terminal/host-key-store');
 const { TargetStore } = require('./terminal/target-store');
 const { SshSessionManager } = require('./terminal/ssh-session');
@@ -361,16 +360,6 @@ app.use(cors({
   exposedHeaders: ['Authorization'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Location-ID', 'X-Location-Revision', 'X-Upload-Batch-ID', 'Content-Range', 'X-Chunk-SHA256']
 }));
-// Increase JSON body limit to 100MB for large file metadata
-app.use(express.json({ limit: '100mb' }));
-app.use(express.urlencoded({ limit: '100mb', extended: true }));
-// Express 5 leaves req.body undefined when a request carries no body; keep the
-// Express 4 contract (empty object) that every handler below relies on.
-app.use((req, res, next) => {
-  if (req.body === undefined) req.body = {};
-  next();
-});
-app.use((req, res, next) => securityMiddleware ? securityMiddleware.validateInput(req, res, next) : next());
 app.use((req, res, next) => {
   if (!req.path.startsWith('/api/')) return next();
   const startedAt = performanceMetrics.start();
@@ -378,7 +367,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use((req, res, next) => {
-  if (securityMiddleware && /^\/api\/(?:files|upload|folders|archive)(?:\/|$)/.test(req.path)) {
+  if (securityMiddleware && /^\/api\/(?:files|upload|folders|archive)(?:\/|$)/i.test(req.path)) {
     return securityMiddleware.fileLimiter(req, res, next);
   }
   next();
@@ -394,16 +383,34 @@ app.use((req, res, next) => {
   res.once('close', done);
   next();
 });
+const validateInput = (req, res, next) => securityMiddleware
+  ? securityMiddleware.validateInput(req, res, next) : next();
+
+// Upload routes authenticate and apply their own limits before reading JSON.
+// Never feed binary chunks or multipart streams through a generic parser.
+const uploadApi = new UploadAPI({ validateInput });
+app.use('/api', uploadApi.getRouter());
+
+app.post('/auth/login',
+  (req, res, next) => securityMiddleware?.authLimiter
+    ? securityMiddleware.authLimiter(req, res, next) : next(),
+  express.json({ limit: '10kb' }),
+  express.urlencoded({ limit: '10kb', extended: true })
+);
+
+// Other endpoints still accept large file metadata.
+app.use(express.json({ limit: '100mb' }));
+app.use(express.urlencoded({ limit: '100mb', extended: true }));
+app.use((req, res, next) => {
+  req.body ??= {};
+  validateInput(req, res, next);
+});
 app.use(express.static(publicDirectory, {
   setHeaders: (response, filePath) => {
     response.setHeader('Cache-Control', /\.(?:js|css)$/.test(filePath)
       ? 'public, max-age=31536000, immutable' : 'no-store');
   }
 }));
-
-// Use the UploadAPI router for all upload endpoints
-const uploadApi = new UploadAPI();
-app.use('/api', uploadApi.getRouter());
 
 // Keep authenticated admin mutations attributable to the requesting User/IP.
 // System events continue to use server.log; log-viewer reads are excluded to
@@ -563,14 +570,7 @@ app.post('/auth/register', async (req, res) => {
   }
 });
 
-app.post('/auth/login', (req, res, next) => {
-  // Apply auth limiter if security middleware is initialized
-  if (securityMiddleware && securityMiddleware.authLimiter) {
-    securityMiddleware.authLimiter(req, res, next);
-  } else {
-    next();
-  }
-}, lazyJsonParser({ limit: '10kb' }), async (req, res) => {
+app.post('/auth/login', async (req, res) => {
   try {
     const { username, password } = req.body;
 
@@ -3240,11 +3240,13 @@ app.post('/api/admin/service/restart', requireAdmin, async (req, res) => {
 // Global error handling middleware for JSON parse errors and other middleware errors
 // This ensures all errors return JSON responses instead of HTML
 app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body exceeds the route limit' });
+  }
   // Handle JSON parse errors from body-parser
   if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
     return res.status(400).json({
-      error: 'Invalid JSON in request body',
-      message: err.message
+      error: 'Invalid JSON in request body'
     });
   }
   

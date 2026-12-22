@@ -119,8 +119,8 @@ test('P36 actual server HTTP fixtures', { timeout: 60000 }, async t => {
     }
   }
   class FixtureUploadAPI extends ActualUploadAPI {
-    constructor() {
-      super({ tempDir: path.join(base, 'staging') });
+    constructor(options) {
+      super({ ...options, tempDir: path.join(base, 'staging') });
       uploadApi = this;
     }
   }
@@ -322,6 +322,22 @@ test('P36 actual server HTTP fixtures', { timeout: 60000 }, async t => {
   });
   await app.locals.configureLocationRuntime();
   await app.locals.refreshSecurity();
+
+  await t.test('upload authentication precedes JSON parsing and each route enforces its limit', async () => {
+    await fixture();
+    const post = { method: 'POST' };
+    const manifest = '/api/upload/sessions/fixture/manifest/pages/0';
+    for (const url of ['/api/upload/batches', '/api/upload/sessions', manifest]) {
+      status(await send(url, {
+        ...post, username: null, body: Buffer.from('{'), headers: { 'content-type': 'application/json' }
+      }), 401);
+      const limit = url === manifest ? 5 * 1024 * 1024 : 20 * 1024;
+      status(await send(url, { ...post, body: { path: 'a'.repeat(limit) } }), 413);
+    }
+    status(await send('/auth/login', {
+      ...post, username: null, body: { username: 'a'.repeat(10 * 1024) }
+    }), 413);
+  });
 
   await t.test('E01/E05 login cookies verify numeric admin 0/user 7 and enforce current staff/admin roles', async () => {
     await fixture();
