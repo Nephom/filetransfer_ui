@@ -17,8 +17,8 @@ pub enum HostKeyDecision {
     TrustedExisting,
     /// The host had no recorded key; it has now been learned and trusted.
     TrustedNew,
-    /// The host had a recorded key that was replaced by the presented key.
-    Replaced,
+    /// The host key changed; return old and new keys for UI confirmation.
+    ChangedOldKey(PublicKey, PublicKey),
 }
 
 fn known_hosts_path() -> Result<PathBuf, String> {
@@ -43,11 +43,15 @@ pub fn verify_and_learn(host: &str, port: u16, key: &PublicKey) -> Result<HostKe
         }
         keys if keys.iter().any(|(_, known)| known == key) => Ok(HostKeyDecision::TrustedExisting),
         keys => {
-            let old_lines: Vec<usize> = keys.into_iter().map(|(line, _)| line).collect();
-            replace_known_host_lines(&path, &old_lines)?;
-            russh::keys::known_hosts::learn_known_hosts_path(host, port, key, &path)
-                .map_err(|error| error.to_string())?;
-            Ok(HostKeyDecision::Replaced)
+            // Key changed - return both old and new keys for UI confirmation
+            // Do NOT replace automatically; let the caller decide
+            let old_key = keys.first().map(|(_, k)| k.clone());
+            if let Some(old_key) = old_key {
+                Ok(HostKeyDecision::ChangedOldKey(old_key, key.clone()))
+            } else {
+                // Fallback: should not happen, but handle gracefully
+                Err("No recorded keys found for host".to_string())
+            }
         }
     }
 }

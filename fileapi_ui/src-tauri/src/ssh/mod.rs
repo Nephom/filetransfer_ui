@@ -211,17 +211,19 @@ impl client::Handler for ClientHandler {
         match known_hosts::verify_and_learn(&self.host, self.port, server_public_key) {
             Ok(known_hosts::HostKeyDecision::TrustedExisting)
             | Ok(known_hosts::HostKeyDecision::TrustedNew) => Ok(true),
-            Ok(known_hosts::HostKeyDecision::Replaced) => {
+            Ok(known_hosts::HostKeyDecision::ChangedOldKey(old_key, new_key)) => {
+                // Key changed - log warning and reject connection for now
+                // The frontend will need to handle this separately
                 let label = format!("SSH@{}:{}", self.host, self.port);
                 crate::oplog::log(
                     "WARN",
                     "ssh_host_key",
-                    "replaced",
+                    "changed",
                     &label,
                     "terminal",
-                    "The stored SSH server key changed and was replaced automatically.",
+                    &format!("Host key changed. Old: {:?}, New: {:?}. Connection rejected pending user confirmation.", old_key, new_key),
                 );
-                Ok(true)
+                Ok(false) // Reject connection until user confirms
             }
             Err(error) => {
                 let label = format!("SSH@{}:{}", self.host, self.port);

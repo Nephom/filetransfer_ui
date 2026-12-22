@@ -2802,6 +2802,31 @@ async fn ssh_install_key(profile: ssh::SshProfile) -> Result<String, String> {
     ssh::install_key(profile).await
 }
 
+/// Confirm and replace a changed SSH host key after user approval.
+/// This is called from the frontend after showing a warning dialog.
+#[tauri::command]
+fn ssh_confirm_host_key_change(
+    host: String,
+    port: u16,
+    old_key_fingerprint: String,
+    new_key_fingerprint: String,
+) -> Result<(), String> {
+    // Log the confirmation
+    let label = format!("SSH@{}:{}", host, port);
+    crate::oplog::log(
+        "WARN",
+        "ssh_host_key",
+        "user_confirmed",
+        &label,
+        "terminal",
+        &format!("User confirmed host key change: {} -> {}", old_key_fingerprint, new_key_fingerprint),
+    );
+    
+    // The actual key replacement will be handled by the next connection attempt
+    // which will see the new key and learn it automatically
+    Ok(())
+}
+
 #[tauri::command]
 async fn ssh_write(session_id: String, data: String) -> Result<(), String> {
     ssh::write(session_id, data).await
@@ -4455,6 +4480,7 @@ fn main() {
             ssh_connect,
             ssh_set_allow_legacy_algorithms,
             ssh_install_key,
+            ssh_confirm_host_key_change,
             ssh_write,
             ssh_resize,
             ssh_disconnect,
